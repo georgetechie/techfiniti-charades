@@ -31,6 +31,19 @@ const sanitizeJoinPayload = (raw: any): Player | null => {
     };
 };
 
+// The state a given player is allowed to see. Clue text is only sent to the
+// current actor; everyone else gets the deck with the text blanked so the
+// answers can't be read off the wire. Unbound connections see no clues at all.
+export const redactStateFor = (state: GameState, playerId?: string): GameState => {
+    const turn = state.currentTurn;
+    const isActor = !!playerId && !!turn && turn.actorId === playerId;
+    return {
+        ...state,
+        clues: state.clues.map(c => ({ ...c, text: '' })),
+        currentTurn: turn && !isActor ? { ...turn, clue: turn.clue ? { ...turn.clue, text: '' } : null } : turn,
+    };
+};
+
 // Initial state factory
 export const createInitialState = (roomCode: string, mode: 'ONLINE' | 'LOCAL' = 'ONLINE'): GameState => ({
     roomCode,
@@ -159,10 +172,12 @@ export const useHostGame = (roomCode: string) => {
 
     // Broadcast state changes
     useEffect(() => {
-        const json = JSON.stringify({ type: 'STATE_UPDATE', payload: gameState });
         connectionsRef.current.forEach(conn => {
             if (conn.open) {
-                conn.send(JSON.parse(json));
+                conn.send({
+                    type: 'STATE_UPDATE',
+                    payload: redactStateFor(gameState, connPlayerRef.current.get(conn)),
+                });
             }
         });
     }, [gameState]);
@@ -231,7 +246,7 @@ export const useHostGame = (roomCode: string) => {
                                 p.id === joining.id ? updatedPlayer : p
                             );
                             const newState = { ...prev, players: updatedPlayers };
-                            conn.send({ type: 'STATE_UPDATE', payload: newState });
+                            conn.send({ type: 'STATE_UPDATE', payload: redactStateFor(newState, joining.id) });
                             return newState;
                         }
 
@@ -250,13 +265,16 @@ export const useHostGame = (roomCode: string) => {
                             players: [...prev.players, newPlayer],
                             teams: newTeams
                         };
-                        conn.send({ type: 'STATE_UPDATE', payload: newState });
+                        conn.send({ type: 'STATE_UPDATE', payload: redactStateFor(newState, joining.id) });
                         return newState;
                     });
                 }
 
                 if (msg.type === 'REQUEST_STATE') {
-                    conn.send({ type: 'STATE_UPDATE', payload: gameStateRef.current });
+                    conn.send({
+                        type: 'STATE_UPDATE',
+                        payload: redactStateFor(gameStateRef.current, connPlayerRef.current.get(conn)),
+                    });
                 }
 
                 if (msg.type === 'PLAYER_ACTION') {
