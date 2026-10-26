@@ -10,6 +10,7 @@ const APP_PREFIX = 'charades-genai-party-2025';
 const getPeerId = (code: string) => `${APP_PREFIX}-${code}`;
 
 const MAX_PLAYERS = 20;
+const PERSIST_INTERVAL_MS = 2000;
 const MAX_NAME_LENGTH = 30;
 const MAX_SEED_LENGTH = 64;
 
@@ -278,8 +279,41 @@ export const useHostGame = (roomCode: string) => {
     // Keep ref sync
     useEffect(() => {
         gameStateRef.current = gameState;
-        localStorage.setItem(`host_state_${roomCode}`, JSON.stringify(gameState));
-    }, [gameState, roomCode]);
+    }, [gameState]);
+
+    // Persist state for host refresh recovery. The timer changes state every second, so
+    // writes are throttled (trailing edge) and flushed when the page is hidden or unloaded.
+    const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const closedRef = useRef(false);
+    const flushPersist = useCallback(() => {
+        if (persistTimerRef.current) {
+            clearTimeout(persistTimerRef.current);
+            persistTimerRef.current = null;
+        }
+        if (closedRef.current) return;
+        try {
+            localStorage.setItem(`host_state_${roomCode}`, JSON.stringify(gameStateRef.current));
+        } catch (err) {
+            console.warn('Failed to persist host state', err);
+        }
+    }, [roomCode]);
+
+    useEffect(() => {
+        if (!persistTimerRef.current) {
+            persistTimerRef.current = setTimeout(flushPersist, PERSIST_INTERVAL_MS);
+        }
+    }, [gameState, flushPersist]);
+
+    useEffect(() => {
+        const onHide = () => { if (document.visibilityState === 'hidden') flushPersist(); };
+        document.addEventListener('visibilitychange', onHide);
+        window.addEventListener('pagehide', flushPersist);
+        return () => {
+            document.removeEventListener('visibilitychange', onHide);
+            window.removeEventListener('pagehide', flushPersist);
+            flushPersist();
+        };
+    }, [flushPersist]);
 
     // Broadcast state changes
     useEffect(() => {
@@ -400,6 +434,12 @@ export const useHostGame = (roomCode: string) => {
         });
         if (peerRef.current) {
             setTimeout(() => peerRef.current?.destroy(), 500);
+        }
+        // Stop any pending or unmount-time write from resurrecting the cleared state
+        closedRef.current = true;
+        if (persistTimerRef.current) {
+            clearTimeout(persistTimerRef.current);
+            persistTimerRef.current = null;
         }
         localStorage.removeItem(`host_state_${roomCode}`);
         localStorage.removeItem(`host_tokens_${roomCode}`);
