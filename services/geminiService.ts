@@ -13,12 +13,37 @@ const shuffle = <T>(array: T[]): T[] => {
   return newArray;
 };
 
+export interface GenerateCluesResult {
+  clues: Clue[];
+  /** Set when fewer clues than requested were produced; safe to show to the user. */
+  warning?: string;
+}
+
+class ClueApiError extends Error {
+  constructor(readonly status: number, readonly retryAfterSec?: number) {
+    super(`Clue API responded ${status}`);
+  }
+}
+
+// Plain-language reason for a failed AI top-up
+const describeFailure = (error: unknown): string => {
+  if (error instanceof ClueApiError) {
+    if (error.status === 429) {
+      return error.retryAfterSec
+        ? `Too many clue requests right now. Try again in ${error.retryAfterSec} seconds.`
+        : 'Too many clue requests right now. Try again in a minute.';
+    }
+    if (error.status === 503) return 'AI clues are not available right now.';
+  }
+  return "Couldn't reach the AI clue generator.";
+};
+
 export const generateClues = async (
   category: string, 
   count: number, 
   difficulty: 'Easy' | 'Medium' | 'Hard',
   avoidList: string[] = []
-): Promise<Clue[]> => {
+): Promise<GenerateCluesResult> => {
   
   const avoidSet = new Set(avoidList.map(t => t.toLowerCase()));
 
@@ -55,8 +80,10 @@ export const generateClues = async (
 
   // If we satisfied the count locally, return immediately
   if (cluesToReturn.length >= count) {
-    return cluesToReturn.slice(0, count);
+    return { clues: cluesToReturn.slice(0, count) };
   }
+
+  let failure: string | undefined;
 
   // 2. If we need more, fetch from AI
   const needed = count - cluesToReturn.length;
@@ -69,7 +96,10 @@ export const generateClues = async (
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ category, count: needed, difficulty, avoidList: avoidList.slice(0, 10) }),
     });
-    if (!response.ok) throw new Error(`Clue API responded ${response.status}`);
+    if (!response.ok) {
+      const retryAfter = Number(response.headers.get('Retry-After'));
+      throw new ClueApiError(response.status, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined);
+    }
 
     const parsed = await response.json();
     const strings: string[] = parsed.clues || [];
@@ -88,15 +118,14 @@ export const generateClues = async (
 
   } catch (error) {
     console.error("Failed to generate clues from AI", error);
-    // Fallback if AI fails and we are short
-    if (cluesToReturn.length === 0) {
-         return Array.from({ length: needed }).map((_, i) => ({
-            id: uuidv4(),
-            text: `Fallback Clue ${i + 1}`,
-            status: 'pending'
-        }));
-    }
+    failure = describeFailure(error);
   }
 
-  return cluesToReturn;
+  if (cluesToReturn.length >= count) return { clues: cluesToReturn };
+
+  const got = cluesToReturn.length;
+  const shortfall = failure
+    ? `${failure} ${got > 0 ? `Only ${got} of ${count} clues were added.` : 'No clues were added.'}`
+    : `Only ${got} of ${count} clues were available for this category.`;
+  return { clues: cluesToReturn, warning: shortfall };
 };

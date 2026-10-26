@@ -2,7 +2,7 @@
 // Keeps the Gemini API key server-side. The client only sends game parameters;
 // the prompt is built here so this can't be used as a general Gemini relay.
 
-import { checkRateLimit, createKvStore, createMemoryStore, KVLike } from '../../services/rateLimit';
+import { checkRateLimit, createKvStore, createMemoryStore, KVLike, withFallback } from '../../services/rateLimit';
 
 interface Env {
   GEMINI_API_KEY?: string;
@@ -35,7 +35,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
   }
 
   // Rate limit before doing any work. CF-Connecting-IP is set by Cloudflare and can't be spoofed by clients.
-  const store = env.RATE_LIMIT_KV ? createKvStore(env.RATE_LIMIT_KV) : memoryStore;
+  const store = env.RATE_LIMIT_KV ? withFallback(createKvStore(env.RATE_LIMIT_KV), memoryStore) : memoryStore;
   const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
   const perIp = await checkRateLimit(store, `ip:${ip}`, PER_IP_LIMIT, PER_IP_WINDOW_MS);
   const global = perIp.allowed

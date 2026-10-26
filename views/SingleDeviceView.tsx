@@ -140,7 +140,13 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
     if (gameState.teams.length < 2) return alert("Need at least 2 teams!");
 
     setIsGenerating(true);
-    const newClues = await generateClues(selectedCategory, clueCount, difficulty, []);
+    const { clues: newClues, warning } = await generateClues(selectedCategory, clueCount, difficulty, []);
+
+    // Nothing to play with: stay on the setup screen so the host can retry or pick another category
+    if (newClues.length === 0) {
+      setIsGenerating(false);
+      return alert(warning ?? 'No clues could be generated.');
+    }
     
     updateState(prev => {
          // Setup first turn logic
@@ -168,6 +174,7 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
          };
     });
     setIsGenerating(false);
+    if (warning) alert(warning);
   };
 
   // Game Flow

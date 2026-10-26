@@ -272,13 +272,16 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer }) => {
     // Get existing clues to avoid duplicates
     const existingTexts = gameState.clues.map(c => c.text);
     
-    const newClues = await generateClues(selectedCategory, clueCount, difficulty, existingTexts);
+    const { clues: newClues, warning } = await generateClues(selectedCategory, clueCount, difficulty, existingTexts);
     
-    updateState(prev => ({ 
-        ...prev, 
-        clues: [...prev.clues, ...newClues]
-    }));
+    if (newClues.length > 0) {
+      updateState(prev => ({ 
+          ...prev, 
+          clues: [...prev.clues, ...newClues]
+      }));
+    }
     setIsGenerating(false);
+    if (warning) alert(warning);
   };
 
   const addCustomClue = () => {

@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { checkRateLimit, createKvStore, createMemoryStore, KVLike } from './rateLimit';
+import { describe, it, expect, vi } from 'vitest';
+import { checkRateLimit, createKvStore, createMemoryStore, KVLike, withFallback } from './rateLimit';
 
 const WINDOW = 60_000;
 // Start of an aligned window, so test times are easy to reason about
@@ -73,5 +73,25 @@ describe('createKvStore', () => {
     const { kv, ttls } = fakeKv();
     await createKvStore(kv).incr('k', 1_000, T0);
     expect(ttls[0]).toBeGreaterThanOrEqual(60);
+  });
+});
+
+describe("withFallback", () => {
+  it("uses the primary store when it works", async () => {
+    const primary = { incr: async () => 7 };
+    const fallback = { incr: async () => 99 };
+    expect(await withFallback(primary, fallback).incr("k", WINDOW, T0)).toBe(7);
+  });
+
+  it("falls back to the secondary store when the primary throws", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const kv: KVLike = {
+      get: async () => null,
+      put: async () => { throw new Error("KV put() limit exceeded for the day."); },
+    };
+    const store = withFallback(createKvStore(kv), createMemoryStore());
+    expect((await checkRateLimit(store, "ip:1", 1, WINDOW, T0)).allowed).toBe(true);
+    expect((await checkRateLimit(store, "ip:1", 1, WINDOW, T0)).allowed).toBe(false);
+    expect(warn).toHaveBeenCalled();
   });
 });

@@ -70,3 +70,18 @@ export const checkRateLimit = async (
   const windowEnd = (Math.floor(now / windowMs) + 1) * windowMs;
   return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((windowEnd - now) / 1000)) };
 };
+
+/**
+ * Use `primary` but fall back to `fallback` if it throws (for example KV write quota exhausted or an
+ * outage), so a storage problem degrades the limiter instead of failing the request.
+ */
+export const withFallback = (primary: RateLimitStore, fallback: RateLimitStore): RateLimitStore => ({
+  async incr(key, windowMs, now) {
+    try {
+      return await primary.incr(key, windowMs, now);
+    } catch (err) {
+      console.warn('Rate limit store failed, using in-memory fallback', err);
+      return fallback.incr(key, windowMs, now);
+    }
+  },
+});
