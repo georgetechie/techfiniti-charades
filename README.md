@@ -5,7 +5,7 @@
 ## ✨ Features
 
 ### 🎮 Gameplay Modes
-*   **Online Multiplayer**: One user acts as the Host (Moderator) on a main screen (TV/Laptop), while other players join via their smartphones using a 6-character room code.
+*   **Online Multiplayer**: One user acts as the Host (Moderator) on a main screen (TV/Laptop), while other players join via their smartphones using an 8-character room code.
 *   **Single Device (Pass & Play)**: A local mode where a single device is passed around between teams.
 
 ### 🤖 AI-Powered Content
@@ -29,7 +29,7 @@
 
 *   **Frontend**: React 19, TypeScript
 *   **Styling**: Tailwind CSS
-*   **AI**: @google/genai SDK (Gemini 2.5 Flash)
+*   **AI**: Gemini 2.5 Flash, called through a Cloudflare Pages Function proxy
 *   **Networking**: PeerJS (WebRTC wrapper)
 *   **Utilities**: UUID (Unique IDs), React DOM
 
@@ -48,20 +48,20 @@
     ```bash
     npm install
     ```
-    *Note: Ensure you have `peerjs`, `@google/genai`, `react`, `react-dom`, `uuid` installed.*
 
 3.  **Environment Setup**:
-    Create a `.env` file in the root directory and add your Google API Key:
+    The Gemini key is only used by the Cloudflare Pages Function in `functions/api/clues.ts` and is never sent to the browser. Create a `.dev.vars` file in the root directory:
     ```env
-    API_KEY=your_google_gemini_api_key_here
+    GEMINI_API_KEY=your_google_gemini_api_key_here
     ```
+    For production, add `GEMINI_API_KEY` as a secret in the Cloudflare Pages project (Settings → Variables and Secrets). Without a key, the app still works from the built-in clue list; AI top-ups return a 503 and fall back to placeholder clues.
 
-4.  **Run the App**:
+4.  **Run the App** (two terminals):
     ```bash
-    npm start
-    # or
-    npm run dev
+    npm run dev       # Vite on :3000
+    npm run dev:api   # Pages Functions on :8788, proxying Vite
     ```
+    Open **http://localhost:8788** (not :3000) so `/api/clues` is served.
 
 ---
 
@@ -71,7 +71,7 @@
 1.  **Host**:
     *   Click "Host a New Game".
     *   Enter your name.
-    *   Share the displayed **6-character Room Code** with your friends.
+    *   Share the displayed **8-character Room Code** with your friends.
     *   Use the "Lobby" controls to add teams, shuffle players, or lock the game.
     *   Click "Start Game Setup" to configure categories and generate clues.
     *   Click "Start Playing".
