@@ -43,3 +43,4 @@ export const AVATAR_STYLES = [
 
 export const INITIAL_ROUND_TIME = 60;
 export const MAX_TEAMS = 10;
+export const ROOM_CODE_LENGTH = 8;

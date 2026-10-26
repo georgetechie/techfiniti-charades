@@ -3,7 +3,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { Player } from '../types';
 import { Button } from '../components/Button';
 import { Avatar } from '../components/Avatar';
-import { AVATAR_STYLES } from '../constants';
+import { AVATAR_STYLES, ROOM_CODE_LENGTH } from '../constants';
 
 interface LandingProps {
   onHost: (code: string, player: Player) => void;
@@ -39,7 +39,7 @@ export const LandingView: React.FC<LandingProps> = ({ onHost, onJoin, onSingleDe
   });
 
   const [mode, setMode] = useState<'MENU' | 'JOIN'>(initialCode ? 'JOIN' : 'MENU');
-  const [joinCode, setJoinCode] = useState(initialCode || '');
+  const [joinCode, setJoinCode] = useState((initialCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, ROOM_CODE_LENGTH));
 
   // Watch for external code updates (e.g. from URL params)
   useEffect(() => {
@@ -78,12 +78,11 @@ export const LandingView: React.FC<LandingProps> = ({ onHost, onJoin, onSingleDe
   const createGame = () => {
     if (!name) return alert('Please enter your name');
     
-    // Generate 6-char alphanumeric code (Uppercase)
-    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-    let code = '';
-    for (let i = 0; i < 6; i++) {
-      code += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
+    // Generate an unguessable code: the room code is the only join secret, so use a CSPRNG.
+    // 32-symbol alphabet (no 0/O/1/I) divides 256 evenly, so there is no modulo bias.
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    const bytes = crypto.getRandomValues(new Uint8Array(ROOM_CODE_LENGTH));
+    const code = Array.from(bytes, b => chars[b % chars.length]).join('');
 
     const player: Player = {
       id: playerId,
@@ -97,7 +96,7 @@ export const LandingView: React.FC<LandingProps> = ({ onHost, onJoin, onSingleDe
 
   const joinGame = () => {
     if (!name) return alert('Please enter your name');
-    if (!joinCode || joinCode.length !== 6) return alert('Please enter a valid 6-character room code');
+    if (!joinCode || joinCode.length !== ROOM_CODE_LENGTH) return alert(`Please enter a valid ${ROOM_CODE_LENGTH}-character room code`);
     
     const player: Player = {
       id: playerId,
@@ -200,13 +199,13 @@ export const LandingView: React.FC<LandingProps> = ({ onHost, onJoin, onSingleDe
                     <label className="text-xs font-bold text-white/50 uppercase ml-1 mb-1 block">Room Code</label>
                     <input
                         type="text"
-                        placeholder="ABC123"
-                        className="w-full bg-dark-900 border border-white/10 rounded-xl px-4 py-4 text-center font-black text-3xl tracking-[0.25em] focus:outline-none focus:ring-2 focus:ring-brand-500 transition-all placeholder:text-white/10 uppercase"
+                        placeholder="ABCD2345"
+                        className="w-full bg-dark-900 border border-white/10 rounded-xl px-4 py-4 text-center font-black text-2xl tracking-[0.2em] focus:outline-none focus:ring-2 focus:ring-brand-500 transition-all placeholder:text-white/10 uppercase"
                         value={joinCode}
-                        onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6))}
+                        onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, ROOM_CODE_LENGTH))}
                     />
                  </div>
-                <Button fullWidth onClick={joinGame} disabled={!name || joinCode.length !== 6}>
+                <Button fullWidth onClick={joinGame} disabled={!name || joinCode.length !== ROOM_CODE_LENGTH}>
                     Enter Room
                 </Button>
                 <Button fullWidth variant="ghost" onClick={() => setMode('MENU')}>

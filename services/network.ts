@@ -13,6 +13,24 @@ const MAX_PLAYERS = 20;
 const MAX_NAME_LENGTH = 30;
 const MAX_SEED_LENGTH = 64;
 
+// Per-device secret proving a rejoining client is the player that originally took the slot.
+// Player ids are visible to everyone in the game, so they cannot serve as credentials.
+const getPlayerToken = (playerId: string): string => {
+    const key = `charades_token_${playerId}`;
+    try {
+        let token = localStorage.getItem(key);
+        if (!token) {
+            token = uuidv4();
+            localStorage.setItem(key, token);
+        }
+        return token;
+    } catch {
+        return uuidv4();
+    }
+};
+
+const isValidToken = (t: unknown): t is string => typeof t === 'string' && t.length >= 8 && t.length <= 128;
+
 // Build a Player from untrusted join data. Only whitelisted fields are copied
 // and isHost is never taken from the wire.
 const sanitizeJoinPayload = (raw: any): Player | null => {
@@ -163,6 +181,11 @@ export const useHostGame = (roomCode: string) => {
     // Connection -> player id it joined as. Actions are authorized against this,
     // never against a player id supplied in the message.
     const connPlayerRef = useRef<Map<DataConnection, string>>(new Map());
+    // Player id -> join token, persisted so a host reload keeps the same protection.
+    // Kept out of GameState because state is broadcast to every player.
+    const tokensRef = useRef<Record<string, string>>((() => {
+        try { return JSON.parse(localStorage.getItem(`host_tokens_${roomCode}`) || '{}'); } catch { return {}; }
+    })());
 
     // Keep ref sync
     useEffect(() => {
@@ -209,6 +232,15 @@ export const useHostGame = (roomCode: string) => {
                     const joining = sanitizeJoinPayload(msg.payload);
                     if (!joining) return;
 
+                    const token = (msg.payload as any).token;
+                    if (!isValidToken(token)) return;
+                    const knownToken = tokensRef.current[joining.id];
+                    if (knownToken && knownToken !== token) {
+                        conn.send({ type: 'JOIN_ERROR', payload: { message: "Player already exists" } });
+                        setTimeout(() => conn.close(), 500);
+                        return;
+                    }
+
                     // Refuse to take over a player that another live connection already holds
                     for (const [other, pid] of connPlayerRef.current) {
                         if (pid === joining.id && other !== conn && other.open) {
@@ -218,6 +250,10 @@ export const useHostGame = (roomCode: string) => {
                         }
                     }
                     connPlayerRef.current.set(conn, joining.id);
+                    if (!knownToken) {
+                        tokensRef.current[joining.id] = token;
+                        try { localStorage.setItem(`host_tokens_${roomCode}`, JSON.stringify(tokensRef.current)); } catch {}
+                    }
 
                     setGameState(prev => {
                         const existingPlayer = prev.players.find(p => p.id === joining.id);
@@ -354,6 +390,7 @@ export const useHostGame = (roomCode: string) => {
             setTimeout(() => peerRef.current?.destroy(), 500);
         }
         localStorage.removeItem(`host_state_${roomCode}`);
+        localStorage.removeItem(`host_tokens_${roomCode}`);
     }, [roomCode]);
 
     const updateState = useCallback((updater: (prev: GameState) => GameState) => {
@@ -407,7 +444,7 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
                 console.log('Connected to Host');
                 setError(null);
                 setIsConnected(true);
-                conn.send({ type: 'PLAYER_JOIN', payload: currentPlayer });
+                conn.send({ type: 'PLAYER_JOIN', payload: { ...currentPlayer, token: getPlayerToken(currentPlayer.id) } });
                 conn.send({ type: 'REQUEST_STATE', payload: { playerId: currentPlayer.id } });
             });
 
