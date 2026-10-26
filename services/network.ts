@@ -1,13 +1,35 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { GameState, NetworkMessage, Player, GamePhase, PlayerActionType } from '../types';
-import { TEAM_COLORS, INITIAL_ROUND_TIME } from '../constants';
+import { TEAM_COLORS, INITIAL_ROUND_TIME, AVATAR_STYLES } from '../constants';
 import { v4 as uuidv4 } from 'uuid';
 import { Peer, DataConnection } from 'peerjs';
 
 // Prefix to ensure our peer IDs don't collide with other apps on the public server
 const APP_PREFIX = 'charades-genai-party-2025';
 const getPeerId = (code: string) => `${APP_PREFIX}-${code}`;
+
+const MAX_PLAYERS = 20;
+const MAX_NAME_LENGTH = 30;
+const MAX_SEED_LENGTH = 64;
+
+// Build a Player from untrusted join data. Only whitelisted fields are copied
+// and isHost is never taken from the wire.
+const sanitizeJoinPayload = (raw: any): Player | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const { id, name, avatarSeed, avatarStyle } = raw;
+    if (typeof id !== 'string' || id.length === 0 || id.length > 64) return null;
+    if (typeof name !== 'string' || typeof avatarSeed !== 'string') return null;
+    const trimmedName = name.trim().slice(0, MAX_NAME_LENGTH);
+    if (!trimmedName) return null;
+    return {
+        id,
+        name: trimmedName,
+        avatarSeed: avatarSeed.slice(0, MAX_SEED_LENGTH),
+        avatarStyle: AVATAR_STYLES.includes(avatarStyle) ? avatarStyle : AVATAR_STYLES[0],
+        isHost: false,
+    };
+};
 
 // Initial state factory
 export const createInitialState = (roomCode: string, mode: 'ONLINE' | 'LOCAL' = 'ONLINE'): GameState => ({
@@ -125,6 +147,9 @@ export const useHostGame = (roomCode: string) => {
     const gameStateRef = useRef(gameState);
     const peerRef = useRef<Peer | null>(null);
     const connectionsRef = useRef<DataConnection[]>([]);
+    // Connection -> player id it joined as. Actions are authorized against this,
+    // never against a player id supplied in the message.
+    const connPlayerRef = useRef<Map<DataConnection, string>>(new Map());
 
     // Keep ref sync
     useEffect(() => {
@@ -158,15 +183,35 @@ export const useHostGame = (roomCode: string) => {
             console.log('New Player Connection:', conn.peer);
 
             conn.on('open', () => {
-                connectionsRef.current.push(conn);
+                if (!connectionsRef.current.includes(conn)) connectionsRef.current.push(conn);
             });
 
             conn.on('data', (data) => {
                 const msg = data as NetworkMessage;
+                if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
 
                 if (msg.type === 'PLAYER_JOIN') {
+                    const joining = sanitizeJoinPayload(msg.payload);
+                    if (!joining) return;
+
+                    // Refuse to take over a player that another live connection already holds
+                    for (const [other, pid] of connPlayerRef.current) {
+                        if (pid === joining.id && other !== conn && other.open) {
+                            conn.send({ type: 'JOIN_ERROR', payload: { message: "Player already connected" } });
+                            setTimeout(() => conn.close(), 500);
+                            return;
+                        }
+                    }
+                    connPlayerRef.current.set(conn, joining.id);
+
                     setGameState(prev => {
-                        const existingPlayer = prev.players.find(p => p.id === msg.payload.id);
+                        const existingPlayer = prev.players.find(p => p.id === joining.id);
+
+                        if (!existingPlayer && prev.players.length >= MAX_PLAYERS) {
+                            conn.send({ type: 'JOIN_ERROR', payload: { message: "Game is Full" } });
+                            setTimeout(() => conn.close(), 500);
+                            return prev;
+                        }
 
                         // Locked game check
                         if (prev.settings.isLocked && !existingPlayer) {
@@ -178,12 +223,12 @@ export const useHostGame = (roomCode: string) => {
                         if (existingPlayer) {
                             // Update player details (reconnect)
                             const updatedPlayer = {
-                                ...msg.payload,
+                                ...joining,
                                 teamId: existingPlayer.teamId,
                                 isHost: existingPlayer.isHost
                             };
                             const updatedPlayers = prev.players.map(p =>
-                                p.id === msg.payload.id ? updatedPlayer : p
+                                p.id === joining.id ? updatedPlayer : p
                             );
                             const newState = { ...prev, players: updatedPlayers };
                             conn.send({ type: 'STATE_UPDATE', payload: newState });
@@ -195,7 +240,7 @@ export const useHostGame = (roomCode: string) => {
                         teamCounts.sort((a, b) => a.count - b.count);
                         const targetTeamId = teamCounts[0].id;
 
-                        const newPlayer = { ...msg.payload, teamId: targetTeamId };
+                        const newPlayer = { ...joining, teamId: targetTeamId };
                         const newTeams = prev.teams.map(t =>
                             t.id === targetTeamId ? { ...t, playerIds: [...t.playerIds, newPlayer.id] } : t
                         );
@@ -215,9 +260,13 @@ export const useHostGame = (roomCode: string) => {
                 }
 
                 if (msg.type === 'PLAYER_ACTION') {
-                    const { action, playerId, data: actionData } = msg.payload;
+                    // Identity comes from the connection, not the message
+                    const playerId = connPlayerRef.current.get(conn);
+                    if (!playerId || !msg.payload || typeof msg.payload !== 'object') return;
+                    const { action, data: actionData } = msg.payload;
 
                     setGameState(prev => {
+                        if (prev.phase !== GamePhase.PLAYING) return prev;
                         // Security: Ensure current turn actor matches requesting player
                         if (!prev.currentTurn || prev.currentTurn.actorId !== playerId) {
                             return prev;
@@ -245,7 +294,8 @@ export const useHostGame = (roomCode: string) => {
                         }
 
                         if (action === 'MARK_RESULT') {
-                            if (prev.settings.allowPlayerControl) {
+                            // Must have revealed a clue, otherwise turns could be skipped for free
+                            if (prev.settings.allowPlayerControl && prev.currentTurn.clue) {
                                 const success = actionData?.success === true;
                                 return calculateNextTurn(prev, success);
                             }
@@ -258,11 +308,13 @@ export const useHostGame = (roomCode: string) => {
 
             conn.on('close', () => {
                 connectionsRef.current = connectionsRef.current.filter(c => c !== conn);
+                connPlayerRef.current.delete(conn);
             });
 
             conn.on('error', (err) => {
                 console.error('Connection error:', err);
                 connectionsRef.current = connectionsRef.current.filter(c => c !== conn);
+                connPlayerRef.current.delete(conn);
             });
         });
 

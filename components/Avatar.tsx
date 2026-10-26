@@ -12,7 +12,7 @@ export const Avatar: React.FC<AvatarProps> = ({ seed, style = 'notionists', size
   // Use a reliable avatar service with dynamic style
   // Fallback to 'notionists' if style is undefined or empty
   const safeStyle = style || 'notionists';
-  const src = `https://api.dicebear.com/9.x/${safeStyle}/svg?seed=${seed}&backgroundColor=b6e3f4,c0aede,d1d4f9`;
+  const src = `https://api.dicebear.com/9.x/${encodeURIComponent(safeStyle)}/svg?seed=${encodeURIComponent(seed)}&backgroundColor=b6e3f4,c0aede,d1d4f9`;
 
   return (
     <div 
