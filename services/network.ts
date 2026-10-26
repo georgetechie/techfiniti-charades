@@ -33,7 +33,7 @@ const isValidToken = (t: unknown): t is string => typeof t === 'string' && t.len
 
 // Build a Player from untrusted join data. Only whitelisted fields are copied
 // and isHost is never taken from the wire.
-const sanitizeJoinPayload = (raw: any): Player | null => {
+export const sanitizeJoinPayload = (raw: any): Player | null => {
     if (!raw || typeof raw !== 'object') return null;
     const { id, name, avatarSeed, avatarStyle } = raw;
     if (typeof id !== 'string' || id.length === 0 || id.length > 64) return null;
