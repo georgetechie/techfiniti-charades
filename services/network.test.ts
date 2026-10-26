@@ -1,6 +1,14 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
-import { calculateNextTurn, createInitialState, redactStateFor, sanitizeJoinPayload } from './network';
+import {
+  applyJoin,
+  applyPlayerAction,
+  calculateNextTurn,
+  checkJoinToken,
+  createInitialState,
+  redactStateFor,
+  sanitizeJoinPayload,
+} from './network';
 import { AVATAR_STYLES } from '../constants';
 import { GamePhase, GameState } from '../types';
 
@@ -183,5 +191,156 @@ describe('sanitizeJoinPayload', () => {
   it('falls back to the default style for unknown styles', () => {
     expect(sanitizeJoinPayload({ ...valid, avatarStyle: '../../evil' })?.avatarStyle).toBe(AVATAR_STYLES[0]);
     expect(sanitizeJoinPayload({ ...valid, avatarStyle: undefined })?.avatarStyle).toBe(AVATAR_STYLES[0]);
+  });
+});
+
+const joiner = (id: string) => ({ id, name: id, avatarSeed: 's', avatarStyle: 'bottts', isHost: false });
+
+describe('applyJoin', () => {
+  it('adds a new player to the smallest team', () => {
+    const lobby = createInitialState('ROOM1234');
+    const { state, error } = applyJoin(lobby, joiner('p1'));
+    expect(error).toBeUndefined();
+    expect(state.players.map(p => p.id)).toEqual(['p1']);
+    expect(state.teams[0].playerIds).toEqual(['p1']);
+
+    const second = applyJoin(state, joiner('p2')).state;
+    expect(second.teams[1].playerIds).toEqual(['p2']);
+    expect(second.players.find(p => p.id === 'p2')?.teamId).toBe(second.teams[1].id);
+  });
+
+  it('does not mutate the previous state', () => {
+    const lobby = createInitialState('ROOM1234');
+    const snapshot = JSON.parse(JSON.stringify(lobby));
+    applyJoin(lobby, joiner('p1'));
+    expect(lobby).toEqual(snapshot);
+  });
+
+  it('keeps team and host flag for a returning player, updating the rest', () => {
+    const state = playingState();
+    state.players[0] = { ...state.players[0], isHost: true };
+    const rejoin = { ...joiner('a1'), name: 'Renamed', isHost: false };
+    const { state: next, error } = applyJoin(state, rejoin);
+    expect(error).toBeUndefined();
+    const a1 = next.players.find(p => p.id === 'a1')!;
+    expect(a1.name).toBe('Renamed');
+    expect(a1.isHost).toBe(true);
+    expect(a1.teamId).toBe(state.teams[0].id);
+    expect(next.players).toHaveLength(state.players.length);
+    expect(next.teams[0].playerIds).toEqual(['a1', 'a2']);
+  });
+
+  it('rejects new players when locked but lets returning players back in', () => {
+    const state = playingState();
+    state.settings.isLocked = true;
+    const blocked = applyJoin(state, joiner('newbie'));
+    expect(blocked.error).toBe('LOCKED');
+    expect(blocked.state).toBe(state);
+    expect(applyJoin(state, joiner('a1')).error).toBeUndefined();
+  });
+
+  it('rejects new players when full but lets returning players back in', () => {
+    const state = playingState();
+    const blocked = applyJoin(state, joiner('newbie'), 3);
+    expect(blocked.error).toBe('FULL');
+    expect(blocked.state).toBe(state);
+    expect(applyJoin(state, joiner('a1'), 3).error).toBeUndefined();
+  });
+});
+
+describe('checkJoinToken', () => {
+  it('reports unknown ids as new', () => {
+    expect(checkJoinToken({}, 'p1', 'tok-12345')).toBe('new');
+  });
+
+  it('matches the recorded token and rejects any other', () => {
+    const tokens = { p1: 'tok-12345' };
+    expect(checkJoinToken(tokens, 'p1', 'tok-12345')).toBe('match');
+    expect(checkJoinToken(tokens, 'p1', 'other-token')).toBe('mismatch');
+  });
+
+  it('does not treat inherited object keys as recorded tokens', () => {
+    expect(checkJoinToken({}, 'constructor', 'tok-12345')).toBe('new');
+    expect(checkJoinToken({}, '__proto__', 'tok-12345')).toBe('new');
+  });
+});
+
+describe('applyPlayerAction', () => {
+  const noClue = () => {
+    const s = playingState();
+    s.currentTurn!.clue = null;
+    s.currentTurn!.isActive = false;
+    return s;
+  };
+
+  it('ignores every action from a player who is not the actor', () => {
+    for (const action of ['REVEAL_CLUE', 'START_TIMER', 'MARK_RESULT']) {
+      const state = playingState();
+      expect(applyPlayerAction(state, 'a2', action, { success: true })).toBe(state);
+      expect(applyPlayerAction(state, 'b1', action, { success: true })).toBe(state);
+    }
+  });
+
+  it('ignores actions outside the PLAYING phase', () => {
+    const state = { ...playingState(), phase: GamePhase.SETUP };
+    expect(applyPlayerAction(state, 'a1', 'MARK_RESULT', { success: true })).toBe(state);
+  });
+
+  it('ignores actions when there is no current turn', () => {
+    const state = { ...playingState(), currentTurn: null };
+    expect(applyPlayerAction(state, 'a1', 'START_TIMER')).toBe(state);
+  });
+
+  it('ignores unknown actions', () => {
+    const state = playingState();
+    expect(applyPlayerAction(state, 'a1', 'DROP_TABLE')).toBe(state);
+  });
+
+  it('reveals a pending clue chosen by the injected rng', () => {
+    const state = noClue();
+    expect(applyPlayerAction(state, 'a1', 'REVEAL_CLUE', undefined, () => 0).currentTurn?.clue?.id).toBe('c1');
+    expect(applyPlayerAction(state, 'a1', 'REVEAL_CLUE', undefined, () => 0.99).currentTurn?.clue?.id).toBe('c2');
+  });
+
+  it('does not reveal a second clue in the same turn', () => {
+    const state = playingState();
+    expect(applyPlayerAction(state, 'a1', 'REVEAL_CLUE')).toBe(state);
+  });
+
+  it('finishes the game when no pending clues remain', () => {
+    const state = noClue();
+    state.clues = state.clues.map(c => ({ ...c, status: 'used' as const }));
+    expect(applyPlayerAction(state, 'a1', 'REVEAL_CLUE').phase).toBe(GamePhase.FINISHED);
+  });
+
+  it('starts the timer once', () => {
+    const state = noClue();
+    const started = applyPlayerAction(state, 'a1', 'START_TIMER');
+    expect(started.currentTurn?.isActive).toBe(true);
+    expect(applyPlayerAction(started, 'a1', 'START_TIMER')).toBe(started);
+  });
+
+  it('scores on MARK_RESULT success and advances the turn', () => {
+    const next = applyPlayerAction(playingState(), 'a1', 'MARK_RESULT', { success: true });
+    expect(next.teams[0].score).toBe(1);
+    expect(next.currentTurn?.actorId).toBe('b1');
+  });
+
+  it('only counts success when it is exactly true', () => {
+    for (const success of ['true', 1, {}, undefined]) {
+      const next = applyPlayerAction(playingState(), 'a1', 'MARK_RESULT', { success });
+      expect(next.teams[0].score).toBe(0);
+    }
+  });
+
+  it('refuses MARK_RESULT before a clue is revealed', () => {
+    const state = noClue();
+    expect(applyPlayerAction(state, 'a1', 'MARK_RESULT', { success: true })).toBe(state);
+  });
+
+  it('refuses MARK_RESULT when player control is disabled', () => {
+    const state = playingState();
+    state.settings.allowPlayerControl = false;
+    expect(applyPlayerAction(state, 'a1', 'MARK_RESULT', { success: true })).toBe(state);
   });
 });

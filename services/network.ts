@@ -166,6 +166,94 @@ export const calculateNextTurn = (prev: GameState, success: boolean): GameState 
     };
 };
 
+// --- Pure host-side game logic (kept out of the React hook so it can be tested) ---
+
+export type JoinError = 'FULL' | 'LOCKED';
+export const JOIN_ERROR_MESSAGES: Record<JoinError, string> = {
+    FULL: 'Game is Full',
+    LOCKED: 'Game is Locked',
+};
+
+// Add a new player (balancing teams) or refresh a returning one. Returning players keep
+// their team and host flag. Always returns a new state object on success.
+export const applyJoin = (
+    prev: GameState,
+    joining: Player,
+    maxPlayers: number = MAX_PLAYERS,
+): { state: GameState; error?: JoinError } => {
+    const existingPlayer = prev.players.find(p => p.id === joining.id);
+
+    if (existingPlayer) {
+        const updatedPlayer = { ...joining, teamId: existingPlayer.teamId, isHost: existingPlayer.isHost };
+        return { state: { ...prev, players: prev.players.map(p => p.id === joining.id ? updatedPlayer : p) } };
+    }
+
+    if (prev.players.length >= maxPlayers) return { state: prev, error: 'FULL' };
+    if (prev.settings.isLocked) return { state: prev, error: 'LOCKED' };
+
+    const targetTeamId = [...prev.teams]
+        .map(t => ({ id: t.id, count: t.playerIds.length }))
+        .sort((a, b) => a.count - b.count)[0].id;
+
+    const newPlayer = { ...joining, teamId: targetTeamId };
+    return {
+        state: {
+            ...prev,
+            players: [...prev.players, newPlayer],
+            teams: prev.teams.map(t =>
+                t.id === targetTeamId ? { ...t, playerIds: [...t.playerIds, newPlayer.id] } : t
+            ),
+        },
+    };
+};
+
+// Result of comparing a presented join token with the one recorded for that player id.
+export const checkJoinToken = (
+    tokens: Record<string, string>,
+    playerId: string,
+    token: string,
+): 'new' | 'match' | 'mismatch' => {
+    const known = Object.prototype.hasOwnProperty.call(tokens, playerId) ? tokens[playerId] : undefined;
+    if (!known) return 'new';
+    return known === token ? 'match' : 'mismatch';
+};
+
+// Apply an action sent by a player. `playerId` must come from the connection, never the message.
+// `random` is injectable so clue selection is deterministic in tests.
+export const applyPlayerAction = (
+    prev: GameState,
+    playerId: string,
+    action: unknown,
+    actionData?: any,
+    random: () => number = Math.random,
+): GameState => {
+    if (prev.phase !== GamePhase.PLAYING) return prev;
+    // Security: Ensure current turn actor matches requesting player
+    if (!prev.currentTurn || prev.currentTurn.actorId !== playerId) return prev;
+
+    if (action === 'REVEAL_CLUE') {
+        if (prev.currentTurn.clue) return prev;
+        const pending = prev.clues.filter(c => c.status === 'pending');
+        if (pending.length === 0) return { ...prev, phase: GamePhase.FINISHED };
+        const nextClue = pending[Math.floor(random() * pending.length)];
+        return { ...prev, currentTurn: { ...prev.currentTurn, clue: nextClue } };
+    }
+
+    if (action === 'START_TIMER') {
+        if (prev.currentTurn.isActive) return prev;
+        return { ...prev, currentTurn: { ...prev.currentTurn, isActive: true } };
+    }
+
+    if (action === 'MARK_RESULT') {
+        // Must have revealed a clue, otherwise turns could be skipped for free
+        if (prev.settings.allowPlayerControl && prev.currentTurn.clue) {
+            return calculateNextTurn(prev, actionData?.success === true);
+        }
+    }
+
+    return prev;
+};
+
 // Hook for the HOST
 export const useHostGame = (roomCode: string) => {
     const [gameState, setGameState] = useState<GameState>(() => {
@@ -234,8 +322,8 @@ export const useHostGame = (roomCode: string) => {
 
                     const token = (msg.payload as any).token;
                     if (!isValidToken(token)) return;
-                    const knownToken = tokensRef.current[joining.id];
-                    if (knownToken && knownToken !== token) {
+                    const tokenStatus = checkJoinToken(tokensRef.current, joining.id, token);
+                    if (tokenStatus === 'mismatch') {
                         conn.send({ type: 'JOIN_ERROR', payload: { message: "Player already exists" } });
                         setTimeout(() => conn.close(), 500);
                         return;
@@ -249,61 +337,22 @@ export const useHostGame = (roomCode: string) => {
                             return;
                         }
                     }
+
+                    // Decide against the latest known state. The updater below stays pure and the
+                    // joiner receives its state via the broadcast effect once the update lands.
+                    const { error } = applyJoin(gameStateRef.current, joining);
+                    if (error) {
+                        conn.send({ type: 'JOIN_ERROR', payload: { message: JOIN_ERROR_MESSAGES[error] } });
+                        setTimeout(() => conn.close(), 500);
+                        return;
+                    }
+
                     connPlayerRef.current.set(conn, joining.id);
-                    if (!knownToken) {
+                    if (tokenStatus === 'new') {
                         tokensRef.current[joining.id] = token;
                         try { localStorage.setItem(`host_tokens_${roomCode}`, JSON.stringify(tokensRef.current)); } catch {}
                     }
-
-                    setGameState(prev => {
-                        const existingPlayer = prev.players.find(p => p.id === joining.id);
-
-                        if (!existingPlayer && prev.players.length >= MAX_PLAYERS) {
-                            conn.send({ type: 'JOIN_ERROR', payload: { message: "Game is Full" } });
-                            setTimeout(() => conn.close(), 500);
-                            return prev;
-                        }
-
-                        // Locked game check
-                        if (prev.settings.isLocked && !existingPlayer) {
-                            conn.send({ type: 'JOIN_ERROR', payload: { message: "Game is Locked" } });
-                            setTimeout(() => conn.close(), 500);
-                            return prev;
-                        }
-
-                        if (existingPlayer) {
-                            // Update player details (reconnect)
-                            const updatedPlayer = {
-                                ...joining,
-                                teamId: existingPlayer.teamId,
-                                isHost: existingPlayer.isHost
-                            };
-                            const updatedPlayers = prev.players.map(p =>
-                                p.id === joining.id ? updatedPlayer : p
-                            );
-                            const newState = { ...prev, players: updatedPlayers };
-                            conn.send({ type: 'STATE_UPDATE', payload: redactStateFor(newState, joining.id) });
-                            return newState;
-                        }
-
-                        // Add new player
-                        const teamCounts = prev.teams.map(t => ({ id: t.id, count: t.playerIds.length }));
-                        teamCounts.sort((a, b) => a.count - b.count);
-                        const targetTeamId = teamCounts[0].id;
-
-                        const newPlayer = { ...joining, teamId: targetTeamId };
-                        const newTeams = prev.teams.map(t =>
-                            t.id === targetTeamId ? { ...t, playerIds: [...t.playerIds, newPlayer.id] } : t
-                        );
-
-                        const newState = {
-                            ...prev,
-                            players: [...prev.players, newPlayer],
-                            teams: newTeams
-                        };
-                        conn.send({ type: 'STATE_UPDATE', payload: redactStateFor(newState, joining.id) });
-                        return newState;
-                    });
+                    setGameState(prev => applyJoin(prev, joining).state);
                 }
 
                 if (msg.type === 'REQUEST_STATE') {
@@ -319,44 +368,7 @@ export const useHostGame = (roomCode: string) => {
                     if (!playerId || !msg.payload || typeof msg.payload !== 'object') return;
                     const { action, data: actionData } = msg.payload;
 
-                    setGameState(prev => {
-                        if (prev.phase !== GamePhase.PLAYING) return prev;
-                        // Security: Ensure current turn actor matches requesting player
-                        if (!prev.currentTurn || prev.currentTurn.actorId !== playerId) {
-                            return prev;
-                        }
-
-                        if (action === 'REVEAL_CLUE') {
-                            if (prev.currentTurn.clue) return prev;
-                            const pending = prev.clues.filter(c => c.status === 'pending');
-                            if (pending.length === 0) {
-                                return { ...prev, phase: GamePhase.FINISHED };
-                            }
-                            const nextClue = pending[Math.floor(Math.random() * pending.length)];
-                            return {
-                                ...prev,
-                                currentTurn: { ...prev.currentTurn, clue: nextClue }
-                            };
-                        }
-
-                        if (action === 'START_TIMER') {
-                            if (prev.currentTurn.isActive) return prev;
-                            return {
-                                ...prev,
-                                currentTurn: { ...prev.currentTurn, isActive: true }
-                            };
-                        }
-
-                        if (action === 'MARK_RESULT') {
-                            // Must have revealed a clue, otherwise turns could be skipped for free
-                            if (prev.settings.allowPlayerControl && prev.currentTurn.clue) {
-                                const success = actionData?.success === true;
-                                return calculateNextTurn(prev, success);
-                            }
-                        }
-
-                        return prev;
-                    });
+                    setGameState(prev => applyPlayerAction(prev, playerId, action, actionData));
                 }
             });
 
