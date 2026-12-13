@@ -52,6 +52,7 @@ vi.mock('peerjs', () => ({ Peer: fake.FakePeer }));
 import {
   ALREADY_CONNECTED_MESSAGE,
   HOST_ID_RETRY_MS,
+  HOST_LIVENESS_CHECK_MS,
   HOST_RECONNECTING_MESSAGE,
   HOST_UNREACHABLE_MESSAGE,
   JOIN_ERROR_MESSAGES,
@@ -59,6 +60,7 @@ import {
   PENDING_CONNECTION_TIMEOUT_MS,
   PLAYER_HEARTBEAT_MS,
   PLAYER_MAX_FAILED_ATTEMPTS,
+  PLAYER_SILENCE_TIMEOUT_MS,
   REMOVED_MESSAGE,
   useHostGame,
   usePlayerGame,
@@ -152,6 +154,13 @@ describe('usePlayerGame reconnects', () => {
     receive(conn, { type: 'JOIN_ERROR', payload: { message: ALREADY_CONNECTED_MESSAGE } });
     tick(PLAYER_HEARTBEAT_MS);
     expect(peer.conns).toHaveLength(2);
+    hook.unmount();
+  });
+
+  it('pings the host on every heartbeat while connected', () => {
+    const { hook, conn } = connect();
+    tick(PLAYER_HEARTBEAT_MS * 3);
+    expect(conn.sent.filter(m => m.type === 'PING')).toHaveLength(3);
     hook.unmount();
   });
 
@@ -289,6 +298,38 @@ describe('useHostGame players', () => {
     act(() => reloaded.result.current.closeGame());
     expect(localStorage.getItem('host_kicked_ROOM1234')).toBeNull();
     reloaded.unmount();
+  });
+
+  it('drops a connection that goes silent, so the player shows as away and can rejoin', () => {
+    const hook = renderHook(() => useHostGame('ROOM1234'));
+    const conn = incoming(fake.peers[0]);
+    join(conn, 'p1');
+    expect(hook.result.current.connectedIds).toEqual(['p1']);
+
+    tick(PLAYER_SILENCE_TIMEOUT_MS + HOST_LIVENESS_CHECK_MS);
+    expect(hook.result.current.connectedIds).toEqual([]);
+    expect(conn.open).toBe(false);
+    expect(ids(hook)).toEqual(['p1']);
+
+    // Back from a new connection with the same token: not refused as "already connected"
+    const again = incoming(fake.peers[0]);
+    join(again, 'p1');
+    expect(again.sent.some(m => m.type === 'JOIN_ERROR')).toBe(false);
+    expect(hook.result.current.connectedIds).toEqual(['p1']);
+    hook.unmount();
+  });
+
+  it('keeps a connection that keeps pinging', () => {
+    const hook = renderHook(() => useHostGame('ROOM1234'));
+    const conn = incoming(fake.peers[0]);
+    join(conn, 'p1');
+    for (let i = 0; i < 10; i++) {
+      tick(PLAYER_HEARTBEAT_MS);
+      act(() => conn.emit('data', { type: 'PING' }));
+    }
+    expect(conn.open).toBe(true);
+    expect(hook.result.current.connectedIds).toEqual(['p1']);
+    hook.unmount();
   });
 
   it('marks a player as away when their connection closes', () => {

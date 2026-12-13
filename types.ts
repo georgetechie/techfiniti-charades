@@ -67,4 +67,5 @@ export type NetworkMessage =
   | { type: 'PLAYER_LEAVE'; payload: { playerId: string } }
   | { type: 'PLAYER_ACTION'; payload: { action: PlayerActionType; playerId: string; data?: any } }
   | { type: 'GAME_ENDED'; payload: any }
+  | { type: 'PING' } // Player -> host on every heartbeat, so the host can spot a vanished player
   | { type: 'HOST_ACTION'; payload: any }; // Generic action passed to host
