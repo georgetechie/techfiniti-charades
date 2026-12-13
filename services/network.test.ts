@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
 import {
+  ALREADY_CONNECTED_MESSAGE,
+  ALREADY_EXISTS_MESSAGE,
+  JOIN_ERROR_MESSAGES,
   applyJoin,
+  applyKick,
   applyPlayerAction,
+  isFatalJoinError,
   calculateNextTurn,
   checkJoinToken,
   createInitialState,
@@ -342,5 +347,102 @@ describe('applyPlayerAction', () => {
     const state = playingState();
     state.settings.allowPlayerControl = false;
     expect(applyPlayerAction(state, 'a1', 'MARK_RESULT', { success: true })).toBe(state);
+  });
+});
+
+describe('applyKick', () => {
+  it('removes the player from the roster and their team', () => {
+    const next = applyKick(playingState(), 'b1');
+    expect(next.players.map(p => p.id)).toEqual(['a1', 'a2']);
+    expect(next.teams[1].playerIds).toEqual([]);
+  });
+
+  it('leaves the turn alone when the kicked player is not acting', () => {
+    const state = playingState();
+    expect(applyKick(state, 'a2').currentTurn).toEqual(state.currentTurn);
+  });
+
+  it('hands a revealed, running turn to the next teammate with a fresh timer', () => {
+    const state = playingState(); // a1 acting with "Titanic" revealed, 10s left, timer running
+    const next = applyKick(state, 'a1');
+    expect(next.currentTurn).toEqual({
+      ...state.currentTurn,
+      actorId: 'a2',
+      clue: null,
+      timeLeft: state.settings.roundTime,
+      isActive: false,
+    });
+    expect(next.teams[0].playerIds).toEqual(['a2']);
+    expect(next.teams[0].score).toBe(0);
+  });
+
+  it('retires the clue the kicked actor saw', () => {
+    const next = applyKick(playingState(), 'a1');
+    expect(next.clues.find(c => c.id === 'c1')?.status).toBe('skipped');
+    expect(next.clues.find(c => c.id === 'c2')?.status).toBe('pending');
+  });
+
+  it('keeps the deck unchanged when no clue was revealed', () => {
+    const state = playingState();
+    state.currentTurn = { ...state.currentTurn!, clue: null, isActive: false, timeLeft: 0 };
+    const next = applyKick(state, 'a1');
+    expect(next.clues).toEqual(state.clues);
+    expect(next.currentTurn?.timeLeft).toBe(state.settings.roundTime);
+  });
+
+  it('can be played on after the kick: the new actor reveals, starts and scores', () => {
+    let s = applyKick(playingState(), 'a1');
+    s = applyPlayerAction(s, 'a2', 'REVEAL_CLUE', undefined, () => 0);
+    expect(s.currentTurn?.clue?.id).toBe('c2'); // c1 was retired
+    s = applyPlayerAction(s, 'a2', 'START_TIMER');
+    expect(s.currentTurn?.isActive).toBe(true);
+    s = applyPlayerAction(s, 'a2', 'MARK_RESULT', { success: true });
+    expect(s.teams[0].score).toBe(1);
+    expect(s.currentTurn?.actorId).toBe('b1');
+  });
+
+  it('passes the turn to the next team when the actor was their team\'s last player', () => {
+    const state = playingState();
+    state.currentTurn = { ...state.currentTurn!, teamId: state.teams[1].id, actorId: 'b1' };
+    const next = applyKick(state, 'b1');
+    expect(next.currentTurn).toMatchObject({
+      teamId: state.teams[0].id,
+      actorId: 'a2',
+      clue: null,
+      isActive: false,
+      timeLeft: state.settings.roundTime,
+    });
+    expect(next.teams.every(t => t.score === 0)).toBe(true);
+    expect(next.clues.find(c => c.id === 'c1')?.status).toBe('skipped');
+  });
+
+  it('keeps the rotation on the same next player when an earlier teammate is removed', () => {
+    const state = playingState();
+    state.players.push({ id: 'a3', name: 'A3', avatarSeed: 's', avatarStyle: 'bottts', isHost: false, teamId: state.teams[0].id });
+    // a2 is acting; a3 is next (index 2)
+    state.teams[0] = { ...state.teams[0], playerIds: ['a1', 'a2', 'a3'], nextPlayerIndex: 2 };
+    state.currentTurn = { ...state.currentTurn!, actorId: 'a2' };
+    const next = applyKick(state, 'a1');
+    expect(next.teams[0].playerIds).toEqual(['a2', 'a3']);
+    expect(next.teams[0].playerIds[next.teams[0].nextPlayerIndex]).toBe('a3');
+  });
+
+  it('does not mutate the input state', () => {
+    const state = playingState();
+    const snapshot = JSON.parse(JSON.stringify(state));
+    applyKick(state, 'a1');
+    expect(state).toEqual(snapshot);
+  });
+});
+
+describe('isFatalJoinError', () => {
+  it('stops reconnecting for refusals that will not clear by themselves', () => {
+    expect(isFatalJoinError(JOIN_ERROR_MESSAGES.LOCKED)).toBe(true);
+    expect(isFatalJoinError(JOIN_ERROR_MESSAGES.FULL)).toBe(true);
+    expect(isFatalJoinError(ALREADY_EXISTS_MESSAGE)).toBe(true);
+  });
+
+  it('keeps reconnecting while the previous connection is still held', () => {
+    expect(isFatalJoinError(ALREADY_CONNECTED_MESSAGE)).toBe(false);
   });
 });
