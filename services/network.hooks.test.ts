@@ -52,13 +52,17 @@ vi.mock('peerjs', () => ({ Peer: fake.FakePeer }));
 import {
   ALREADY_CONNECTED_MESSAGE,
   HOST_ID_RETRY_MS,
+  HOST_RECONNECTING_MESSAGE,
+  HOST_UNREACHABLE_MESSAGE,
   JOIN_ERROR_MESSAGES,
   MAX_HOST_ID_RETRIES,
+  PENDING_CONNECTION_TIMEOUT_MS,
   PLAYER_HEARTBEAT_MS,
+  PLAYER_MAX_FAILED_ATTEMPTS,
   useHostGame,
   usePlayerGame,
 } from './network';
-import { Player } from '../types';
+import { GamePhase, Player } from '../types';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -150,6 +154,56 @@ describe('usePlayerGame reconnects', () => {
     hook.unmount();
   });
 
+  it('gives up and reports the host unreachable after repeated failed attempts', () => {
+    const { hook, peer, conn } = connect();
+    act(() => conn.close());
+    tick(PLAYER_HEARTBEAT_MS * (PLAYER_MAX_FAILED_ATTEMPTS - 1));
+    expect(hook.result.current.error).toBeNull();
+    tick(PLAYER_HEARTBEAT_MS);
+    expect(hook.result.current.error).toBe(HOST_UNREACHABLE_MESSAGE);
+    const attempts = peer.conns.length;
+    tick(PLAYER_HEARTBEAT_MS * 5);
+    expect(peer.conns).toHaveLength(attempts);
+    hook.unmount();
+  });
+
+  it('waits for a slow connection attempt instead of stacking up new ones', () => {
+    const hook = renderHook(() => usePlayerGame('ROOM1234', player));
+    const peer = fake.peers[fake.peers.length - 1];
+    act(() => {
+      peer.open = true;
+      peer.emit('open');
+    });
+    expect(peer.conns).toHaveLength(1);
+    tick(PENDING_CONNECTION_TIMEOUT_MS - PLAYER_HEARTBEAT_MS);
+    expect(peer.conns).toHaveLength(1);
+    tick(PLAYER_HEARTBEAT_MS * 2);
+    expect(peer.conns).toHaveLength(2);
+    hook.unmount();
+  });
+
+  it("ignores an abandoned attempt closing after a newer one opened", () => {
+    const hook = renderHook(() => usePlayerGame('ROOM1234', player));
+    const peer = fake.peers[fake.peers.length - 1];
+    act(() => {
+      peer.open = true;
+      peer.emit('open');
+    });
+    tick(PENDING_CONNECTION_TIMEOUT_MS + PLAYER_HEARTBEAT_MS);
+    const [stale, live] = peer.conns;
+    act(() => {
+      live.open = true;
+      live.emit('open');
+    });
+    expect(hook.result.current.isConnected).toBe(true);
+
+    act(() => stale.emit('close'));
+    expect(hook.result.current.isConnected).toBe(true);
+    tick(PLAYER_HEARTBEAT_MS * 3);
+    expect(peer.conns).toHaveLength(2);
+    hook.unmount();
+  });
+
   it('starts over when the player asks to try again', () => {
     const { hook, conn } = connect();
     receive(conn, { type: 'JOIN_ERROR', payload: { message: JOIN_ERROR_MESSAGES.LOCKED } });
@@ -205,6 +259,45 @@ describe('useHostGame peer id', () => {
     act(() => fake.peers[0].emit('error', Object.assign(new Error('net'), { type: 'network' })));
     tick(HOST_ID_RETRY_MS * 3);
     expect(fake.peers).toHaveLength(1);
+    hook.unmount();
+  });
+
+  it('reconnects to the broker after losing it and shows a banner meanwhile', () => {
+    const reconnect = vi.spyOn(fake.FakePeer.prototype, 'reconnect');
+    const hook = renderHook(() => useHostGame('ROOM1234'));
+    const peer = fake.peers[0];
+    act(() => peer.emit('open', peer.id));
+
+    act(() => {
+      peer.disconnected = true;
+      peer.emit('disconnected');
+    });
+    expect(hook.result.current.hostError).toBe(HOST_RECONNECTING_MESSAGE);
+    expect(reconnect).not.toHaveBeenCalled();
+
+    tick(HOST_ID_RETRY_MS);
+    expect(reconnect).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      peer.disconnected = false;
+      peer.emit('open', peer.id);
+    });
+    expect(hook.result.current.hostError).toBeNull();
+    hook.unmount();
+  });
+
+  it('starts a fresh game when the saved state is unreadable', () => {
+    localStorage.setItem('host_state_ROOM1234', '{not json');
+    const hook = renderHook(() => useHostGame('ROOM1234'));
+    expect(hook.result.current.gameState.phase).toBe(GamePhase.LOBBY);
+    expect(hook.result.current.gameState.teams).toHaveLength(2);
+    hook.unmount();
+  });
+
+  it('ignores a saved state with the wrong shape', () => {
+    localStorage.setItem('host_state_ROOM1234', JSON.stringify({ phase: 'PLAYING' }));
+    const hook = renderHook(() => useHostGame('ROOM1234'));
+    expect(hook.result.current.gameState.phase).toBe(GamePhase.LOBBY);
     hook.unmount();
   });
 

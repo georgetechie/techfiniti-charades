@@ -84,8 +84,10 @@ export const LandingView: React.FC<LandingProps> = ({ onHost, onJoin, onSingleDe
     const bytes = crypto.getRandomValues(new Uint8Array(ROOM_CODE_LENGTH));
     const code = Array.from(bytes, b => chars[b % chars.length]).join('');
 
+    // A fresh id per hosted room, not the saved one: localStorage is shared between tabs, so a player
+    // tab opened in this browser would otherwise join with the host's id. The host session keeps it per tab.
     const player: Player = {
-      id: playerId,
+      id: uuidv4(),
       name,
       avatarSeed: seed,
       avatarStyle,

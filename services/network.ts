@@ -14,8 +14,14 @@ const PERSIST_INTERVAL_MS = 2000;
 // After a host reload the PeerJS broker can keep the old page's id registered for a few seconds
 export const HOST_ID_RETRY_MS = 2000;
 export const MAX_HOST_ID_RETRIES = 15;
+export const HOST_RECONNECTING_MESSAGE = 'Lost connection to the server. Reconnecting…';
 // Players keep their reconnect loop running between these checks
 export const PLAYER_HEARTBEAT_MS = 2000;
+// A connection attempt still not open after this long is abandoned and tried again
+export const PENDING_CONNECTION_TIMEOUT_MS = 10_000;
+// Heartbeats in a row without a connection before the player stops trying (about 2 minutes)
+export const PLAYER_MAX_FAILED_ATTEMPTS = 60;
+export const HOST_UNREACHABLE_MESSAGE = "Can't reach the host. The game may have ended.";
 const MAX_NAME_LENGTH = 30;
 const MAX_SEED_LENGTH = 64;
 
@@ -92,7 +98,8 @@ export const createInitialState = (roomCode: string, mode: 'ONLINE' | 'LOCAL' = 
 
 // Helper to merge saved state with defaults to handle schema updates/migrations
 const hydrateState = (saved: any, initial: GameState): GameState => {
-    if (!saved) return initial;
+    if (!saved || typeof saved !== 'object') return initial;
+    if (!Array.isArray(saved.players) || !Array.isArray(saved.teams) || !Array.isArray(saved.clues)) return initial;
 
     // Deep merge settings to ensure new flags (like allowPlayerControl) exist
     const mergedSettings = {
@@ -118,6 +125,51 @@ const hydrateState = (saved: any, initial: GameState): GameState => {
     };
 };
 
+export const MIN_ROUND_TIME = 10;
+export const MAX_ROUND_TIME = 300;
+// Round time from a form field: a blank or tiny value would end every turn on its first tick
+export const clampRoundTime = (seconds: number): number =>
+    Number.isFinite(seconds) ? Math.min(MAX_ROUND_TIME, Math.max(MIN_ROUND_TIME, Math.round(seconds))) : INITIAL_ROUND_TIME;
+
+// Index of the first team at or after `from` (wrapping) that has players, or -1 if none has
+const nextTeamWithPlayers = (teams: GameState['teams'], from: number): number => {
+    for (let i = 0; i < teams.length; i++) {
+        const idx = (from + i) % teams.length;
+        if (teams[idx].playerIds.length > 0) return idx;
+    }
+    return -1;
+};
+
+// Hand the turn to the team at `teamIdx` (which must have players) and advance its rotation
+const turnForTeam = (
+    state: GameState,
+    teamIdx: number,
+    roundNumber: number,
+): Pick<GameState, 'teams' | 'currentTurn'> => {
+    const team = state.teams[teamIdx];
+    const playerIndex = team.nextPlayerIndex < team.playerIds.length ? team.nextPlayerIndex : 0;
+    return {
+        teams: state.teams.map((t, idx) =>
+            idx === teamIdx ? { ...t, nextPlayerIndex: (playerIndex + 1) % t.playerIds.length } : t
+        ),
+        currentTurn: {
+            teamId: team.id,
+            actorId: team.playerIds[playerIndex],
+            clue: null,
+            timeLeft: clampRoundTime(state.settings.roundTime),
+            isActive: false,
+            roundNumber,
+        },
+    };
+};
+
+// Start the first turn. Returns `prev` unchanged unless at least two teams have players.
+export const startPlaying = (prev: GameState): GameState => {
+    if (prev.teams.filter(t => t.playerIds.length > 0).length < 2) return prev;
+    const first = nextTeamWithPlayers(prev.teams, 0);
+    return { ...prev, phase: GamePhase.PLAYING, ...turnForTeam(prev, first, 1) };
+};
+
 // Shared Logic for advancing turn
 export const calculateNextTurn = (prev: GameState, success: boolean): GameState => {
     if (!prev.currentTurn) return prev;
@@ -140,44 +192,21 @@ export const calculateNextTurn = (prev: GameState, success: boolean): GameState 
     const currentTeamIdx = prev.teams.findIndex(t => t.id === prev.currentTurn!.teamId);
     if (currentTeamIdx === -1) return prev;
 
-    const nextTeamIdx = (currentTeamIdx + 1) % prev.teams.length;
-    const nextTeam = prev.teams[nextTeamIdx];
+    // Teams left empty (everyone moved or kicked) are skipped; with nobody left the game ends
+    const scored: GameState = { ...prev, teams: newTeams, clues: newClues };
+    const nextTeamIdx = nextTeamWithPlayers(newTeams, currentTeamIdx + 1);
+    if (nextTeamIdx === -1) return { ...scored, phase: GamePhase.FINISHED, currentTurn: null };
 
-    // Get next player for the NEW team
-    let playerIndex = nextTeam.nextPlayerIndex || 0;
-    if (playerIndex >= nextTeam.playerIds.length) {
-        playerIndex = 0;
-    }
-    const actorId = nextTeam.playerIds[playerIndex];
-
-    // Update index for next time this team plays
-    const newNextIndex = (playerIndex + 1) % (nextTeam.playerIds.length || 1);
-
-    const updatedTeams = newTeams.map((t, idx) =>
-        idx === nextTeamIdx ? { ...t, nextPlayerIndex: newNextIndex } : t
-    );
-
-    return {
-        ...prev,
-        teams: updatedTeams,
-        clues: newClues,
-        currentTurn: {
-            teamId: nextTeam.id,
-            actorId: actorId,
-            clue: null,
-            timeLeft: prev.settings.roundTime,
-            isActive: false,
-            roundNumber: prev.currentTurn.roundNumber + 1
-        }
-    };
+    return { ...scored, ...turnForTeam(scored, nextTeamIdx, prev.currentTurn.roundNumber + 1) };
 };
 
 // --- Pure host-side game logic (kept out of the React hook so it can be tested) ---
 
-export type JoinError = 'FULL' | 'LOCKED';
+export type JoinError = 'FULL' | 'LOCKED' | 'HOST_ID';
 export const JOIN_ERROR_MESSAGES: Record<JoinError, string> = {
     FULL: 'Game is Full',
     LOCKED: 'Game is Locked',
+    HOST_ID: 'This browser is hosting the game. Join from another browser or a private window.',
 };
 export const ALREADY_CONNECTED_MESSAGE = 'Player already connected';
 export const ALREADY_EXISTS_MESSAGE = 'Player already exists';
@@ -221,7 +250,7 @@ export const applyKick = (prev: GameState, playerId: string): GameState => {
             ...turn,
             actorId: team.playerIds[idx],
             clue: null,
-            timeLeft: prev.settings.roundTime,
+            timeLeft: clampRoundTime(prev.settings.roundTime),
             isActive: false,
         },
     };
@@ -235,6 +264,9 @@ export const applyJoin = (
     maxPlayers: number = MAX_PLAYERS,
 ): { state: GameState; error?: JoinError } => {
     const existingPlayer = prev.players.find(p => p.id === joining.id);
+
+    // Nobody joins as the moderator, whose seat has no team and can never act
+    if (existingPlayer?.isHost) return { state: prev, error: 'HOST_ID' };
 
     if (existingPlayer) {
         const updatedPlayer = { ...joining, teamId: existingPlayer.teamId, isHost: existingPlayer.isHost };
@@ -310,10 +342,15 @@ export const applyPlayerAction = (
 // Hook for the HOST
 export const useHostGame = (roomCode: string) => {
     const [gameState, setGameState] = useState<GameState>(() => {
-        const savedStr = localStorage.getItem(`host_state_${roomCode}`);
-        const saved = savedStr ? JSON.parse(savedStr) : null;
         const initial = createInitialState(roomCode, 'ONLINE');
-        return hydrateState(saved, initial);
+        // A damaged save would otherwise fail on every reload, since the tab always returns here
+        try {
+            const savedStr = localStorage.getItem(`host_state_${roomCode}`);
+            return hydrateState(savedStr ? JSON.parse(savedStr) : null, initial);
+        } catch (err) {
+            console.warn('Ignoring unreadable saved host state', err);
+            return initial;
+        }
     });
 
     const gameStateRef = useRef(gameState);
@@ -387,6 +424,7 @@ export const useHostGame = (roomCode: string) => {
         const peerId = getPeerId(roomCode);
         let disposed = false;
         let retryTimer: ReturnType<typeof setTimeout> | null = null;
+        let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
         let retries = 0;
 
         const handleConnection = (conn: DataConnection) => {
@@ -472,6 +510,8 @@ export const useHostGame = (roomCode: string) => {
             console.log('Initializing Host Peer:', peerId);
             const peer = new Peer(peerId, { debug: 1 });
             peerRef.current = peer;
+            // Set before we destroy this peer ourselves, so its 'disconnected' event isn't taken for a dropout
+            let abandoned = false;
 
             peer.on('open', (id) => {
                 console.log('Host Online:', id);
@@ -481,11 +521,28 @@ export const useHostGame = (roomCode: string) => {
 
             peer.on('connection', handleConnection);
 
+            // Losing the broker leaves open player connections working, but nobody new can reach the room
+            peer.on('disconnected', () => {
+                if (disposed || abandoned || peer.destroyed) return;
+                setHostError(HOST_RECONNECTING_MESSAGE);
+                if (reconnectTimer) clearTimeout(reconnectTimer);
+                reconnectTimer = setTimeout(() => {
+                    reconnectTimer = null;
+                    if (!disposed && !abandoned && !peer.destroyed && peer.disconnected) peer.reconnect();
+                }, HOST_ID_RETRY_MS);
+            });
+
             peer.on('error', (err) => {
                 console.error('Host Peer Error:', err);
                 // A reload (or React StrictMode's remount) can find the broker still holding this
                 // id for the previous page. It is released shortly, so claim it again.
-                if (err.type !== 'unavailable-id' || disposed) return;
+                if (disposed) return;
+                if (err.type === 'network' || err.type === 'server-error' || err.type === 'socket-error') {
+                    setHostError(HOST_RECONNECTING_MESSAGE);
+                    return;
+                }
+                if (err.type !== 'unavailable-id') return;
+                abandoned = true;
                 peer.destroy();
                 if (retries >= MAX_HOST_ID_RETRIES) {
                     setHostError('Players can\'t connect: this room is already open in another window or tab.');
@@ -501,6 +558,7 @@ export const useHostGame = (roomCode: string) => {
         return () => {
             disposed = true;
             if (retryTimer) clearTimeout(retryTimer);
+            if (reconnectTimer) clearTimeout(reconnectTimer);
             peerRef.current?.destroy();
         };
     }, [roomCode]);
@@ -544,6 +602,10 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
     // because the reconnect handlers below are created once per connection attempt and would
     // otherwise keep seeing the value `error` had at that time.
     const stoppedRef = useRef(false);
+    // When the attempt in connRef started, while it is not open yet
+    const connStartedRef = useRef(0);
+    // Heartbeats in a row that found no open connection
+    const failedAttemptsRef = useRef(0);
 
     // Sync ref
     useEffect(() => {
@@ -567,17 +629,36 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
         peerRef.current = peer;
         // A manual reconnect starts over, even after a fatal error
         stoppedRef.current = false;
+        failedAttemptsRef.current = 0;
+        connRef.current = null;
+
+        // Forget `conn` only if it is still the current attempt; an old one closing must not drop the live one
+        const forget = (conn: DataConnection) => {
+            if (connRef.current !== conn) return;
+            connRef.current = null;
+            setIsConnected(false);
+        };
 
         const connectToHost = () => {
-            if (stoppedRef.current || connRef.current?.open) return;
+            if (stoppedRef.current) return;
+            const current = connRef.current;
+            if (current?.open) return;
+            // One attempt at a time: a slow one gets time to open before it is replaced
+            if (current && Date.now() - connStartedRef.current < PENDING_CONNECTION_TIMEOUT_MS) return;
+            if (current) {
+                connRef.current = null;
+                current.close();
+            }
 
             console.log('Connecting to host...');
             const hostId = getPeerId(roomCode);
             const conn = peer.connect(hostId, { reliable: true });
             connRef.current = conn;
+            connStartedRef.current = Date.now();
 
             conn.on('open', () => {
                 console.log('Connected to Host');
+                failedAttemptsRef.current = 0;
                 setError(null);
                 setIsConnected(true);
                 conn.send({ type: 'PLAYER_JOIN', payload: { ...currentPlayer, token: getPlayerToken(currentPlayer.id) } });
@@ -606,14 +687,12 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
 
             conn.on('close', () => {
                 console.warn('Connection closed');
-                connRef.current = null;
-                setIsConnected(false);
+                forget(conn);
             });
 
             conn.on('error', (err) => {
                 console.error('Connection error', err);
-                connRef.current = null;
-                setIsConnected(false);
+                forget(conn);
             });
         };
 
@@ -626,13 +705,9 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
             // Don't set error immediately for disconnects, only fatal
             if (err.type === 'peer-unavailable') {
                 // Host might be temporarily offline (reloading), so we don't set a hard error.
-                // We just ensure we are marked as disconnected so the loop retries.
+                // The pending attempt has failed, so the loop may retry right away.
                 setIsConnected(false);
-                connRef.current = null;
-            } else if (err.type === 'unavailable-id') {
-                // Similar to peer-unavailable
-                setIsConnected(false);
-                connRef.current = null;
+                if (connRef.current && !connRef.current.open) connRef.current = null;
             } else {
                 // For other errors, just mark disconnected, let heartbeat retry
                 setIsConnected(false);
@@ -668,6 +743,13 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
             }
 
             if (!connRef.current || !connRef.current.open) {
+                failedAttemptsRef.current++;
+                if (failedAttemptsRef.current >= PLAYER_MAX_FAILED_ATTEMPTS) {
+                    // The host is gone (closed its tab without ending the game); stop until asked to try again
+                    stoppedRef.current = true;
+                    setError(HOST_UNREACHABLE_MESSAGE);
+                    return;
+                }
                 console.log('Heartbeat: Connection lost, retrying host...');
                 if (peer.open) connectToHost();
             } else {
