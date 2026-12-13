@@ -5,6 +5,10 @@ import { Button } from '../components/Button';
 import { Avatar } from '../components/Avatar';
 import { AVATAR_STYLES, ROOM_CODE_LENGTH } from '../constants';
 
+// Room codes are upper-case letters and digits; anything else typed or pasted is dropped
+const normalizeRoomCode = (raw: string): string =>
+  raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, ROOM_CODE_LENGTH);
+
 interface LandingProps {
   onHost: (code: string, player: Player) => void;
   onJoin: (code: string, player: Player) => void;
@@ -39,12 +43,12 @@ export const LandingView: React.FC<LandingProps> = ({ onHost, onJoin, onSingleDe
   });
 
   const [mode, setMode] = useState<'MENU' | 'JOIN'>(initialCode ? 'JOIN' : 'MENU');
-  const [joinCode, setJoinCode] = useState((initialCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, ROOM_CODE_LENGTH));
+  const [joinCode, setJoinCode] = useState(normalizeRoomCode(initialCode || ''));
 
   // Watch for external code updates (e.g. from URL params)
   useEffect(() => {
     if (initialCode) {
-        setJoinCode(initialCode);
+        setJoinCode(normalizeRoomCode(initialCode));
         setMode('JOIN');
     }
   }, [initialCode]);
@@ -204,7 +208,7 @@ export const LandingView: React.FC<LandingProps> = ({ onHost, onJoin, onSingleDe
                         placeholder="ABCD2345"
                         className="w-full bg-dark-900 border border-white/10 rounded-xl px-4 py-4 text-center font-black text-2xl tracking-[0.2em] focus:outline-none focus:ring-2 focus:ring-brand-500 transition-all placeholder:text-white/10 uppercase"
                         value={joinCode}
-                        onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, ROOM_CODE_LENGTH))}
+                        onChange={(e) => setJoinCode(normalizeRoomCode(e.target.value))}
                     />
                  </div>
                 <Button fullWidth onClick={joinGame} disabled={!name || joinCode.length !== ROOM_CODE_LENGTH}>

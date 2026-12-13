@@ -7,6 +7,12 @@ import {
   applyJoin,
   applyKick,
   applyPlayerAction,
+  applyTimerTick,
+  applyTurnAction,
+  clampPointsToWin,
+  describeResult,
+  hydrateState,
+  winningTeams,
   isFatalJoinError,
   calculateNextTurn,
   checkJoinToken,
@@ -328,6 +334,126 @@ describe('checkJoinToken', () => {
   it('does not treat inherited object keys as recorded tokens', () => {
     expect(checkJoinToken({}, 'constructor', 'tok-12345')).toBe('new');
     expect(checkJoinToken({}, '__proto__', 'tok-12345')).toBe('new');
+  });
+});
+
+describe('applyTurnAction', () => {
+  const beforeReveal = (): GameState => {
+    const s = playingState();
+    return { ...s, currentTurn: { ...s.currentTurn!, clue: null, isActive: false } };
+  };
+
+  it('reveals a pending clue chosen by the random source', () => {
+    expect(applyTurnAction(beforeReveal(), 'REVEAL_CLUE', undefined, () => 0.99).currentTurn?.clue?.id).toBe('c2');
+  });
+
+  it('ends the game when there is no clue left to reveal', () => {
+    const state = beforeReveal();
+    state.clues = state.clues.map(c => ({ ...c, status: 'used' as const }));
+    expect(applyTurnAction(state, 'REVEAL_CLUE').phase).toBe(GamePhase.FINISHED);
+  });
+
+  it('starts the timer once', () => {
+    const started = applyTurnAction(beforeReveal(), 'START_TIMER');
+    expect(started.currentTurn?.isActive).toBe(true);
+    expect(applyTurnAction(started, 'START_TIMER')).toBe(started);
+  });
+
+  it('marks a result only after a clue was revealed', () => {
+    const state = beforeReveal();
+    expect(applyTurnAction(state, 'MARK_RESULT', { success: true })).toBe(state);
+    expect(applyTurnAction(playingState(), 'MARK_RESULT', { success: true }).teams[0].score).toBe(1);
+  });
+
+  it("marks a result for the host even when actors can't", () => {
+    const state = playingState();
+    state.settings.allowPlayerControl = false;
+    expect(applyTurnAction(state, 'MARK_RESULT', { success: true }).teams[0].score).toBe(1);
+    expect(applyPlayerAction(state, 'a1', 'MARK_RESULT', { success: true })).toBe(state);
+  });
+
+  it('does nothing outside play or for unknown actions', () => {
+    const lobby = createInitialState('ROOM1234');
+    expect(applyTurnAction(lobby, 'START_TIMER')).toBe(lobby);
+    const state = playingState();
+    expect(applyTurnAction(state, 'DROP_TABLE')).toBe(state);
+  });
+});
+
+describe('applyTimerTick', () => {
+  it('counts down while the timer runs', () => {
+    expect(applyTimerTick(playingState()).currentTurn?.timeLeft).toBe(9);
+  });
+
+  it('does nothing while the timer is stopped', () => {
+    const state = playingState();
+    state.currentTurn!.isActive = false;
+    expect(applyTimerTick(state)).toBe(state);
+  });
+
+  it('passes the turn without a point when time runs out', () => {
+    const state = playingState();
+    state.currentTurn!.timeLeft = 1;
+    const next = applyTimerTick(state);
+    expect(next.currentTurn?.teamId).toBe(state.teams[1].id);
+    expect(next.teams[0].score).toBe(0);
+  });
+});
+
+describe('points to win', () => {
+  it('ends the game on the point that reaches the target', () => {
+    const state = playingState();
+    state.settings.pointsToWin = 3;
+    state.teams[0].score = 2;
+    const next = calculateNextTurn(state, true);
+    expect(next.phase).toBe(GamePhase.FINISHED);
+    expect(next.teams[0].score).toBe(3);
+    expect(next.currentTurn).toBeNull();
+  });
+
+  it('keeps playing below the target and with no target', () => {
+    const state = playingState();
+    state.settings.pointsToWin = 3;
+    state.teams[0].score = 1;
+    expect(calculateNextTurn(state, true).phase).toBe(GamePhase.PLAYING);
+
+    state.settings.pointsToWin = 0;
+    state.teams[0].score = 99;
+    expect(calculateNextTurn(state, true).phase).toBe(GamePhase.PLAYING);
+  });
+
+  it('clamps the target from a form field', () => {
+    expect(clampPointsToWin(NaN)).toBe(0);
+    expect(clampPointsToWin(-3)).toBe(0);
+    expect(clampPointsToWin(1000)).toBe(100);
+    expect(clampPointsToWin(7)).toBe(7);
+  });
+
+  it('gives games saved before the target existed no target', () => {
+    const initial = createInitialState('ROOM1234');
+    const legacy = { ...playingState(), settings: { ...playingState().settings, roundsToWin: 5 } as any };
+    delete legacy.settings.pointsToWin;
+    const restored = hydrateState(JSON.parse(JSON.stringify(legacy)), initial);
+    expect(restored.settings.pointsToWin).toBe(0);
+    expect('roundsToWin' in restored.settings).toBe(false);
+  });
+
+  it('keeps a saved target', () => {
+    const saved = playingState();
+    saved.settings.pointsToWin = 4;
+    expect(hydrateState(JSON.parse(JSON.stringify(saved)), createInitialState('ROOM1234')).settings.pointsToWin).toBe(4);
+  });
+});
+
+describe('game results', () => {
+  const teams = (scores: number[]) =>
+    scores.map((score, i) => ({ id: `t${i}`, name: `Team ${i}`, color: 'bg-red-500', score, playerIds: [], nextPlayerIndex: 0 }));
+
+  it('names the winner, a tie, or nobody', () => {
+    expect(describeResult(teams([3, 1]))).toBe('Team 0 wins!');
+    expect(describeResult(teams([2, 2, 1]))).toBe("It's a tie between Team 0 and Team 1!");
+    expect(describeResult(teams([0, 0]))).toBe('No points scored');
+    expect(winningTeams(teams([0, 0]))).toEqual([]);
   });
 });
 

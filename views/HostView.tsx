@@ -1,11 +1,14 @@
 
 import React, { useState, useEffect, useRef } from 'react';
-import { useHostGame, calculateNextTurn, clampRoundTime, startPlaying, MIN_ROUND_TIME, MAX_ROUND_TIME } from '../services/network';
+import {
+  useHostGame, calculateNextTurn, applyTurnAction, applyTimerTick, clampRoundTime, clampPointsToWin, startPlaying,
+  describeResult, winningTeams, MIN_ROUND_TIME, MAX_ROUND_TIME, MAX_POINTS_TO_WIN,
+} from '../services/network';
 import { Player, Clue, GamePhase } from '../types';
 import { clampClueCount, generateClues, MAX_CLUES_PER_REQUEST } from '../services/geminiService';
 import { Button } from '../components/Button';
 import { Avatar } from '../components/Avatar';
-import { CATEGORIES, TEAM_COLORS } from '../constants';
+import { CATEGORIES, TEAM_COLORS, teamBorderClass } from '../constants';
 import { v4 as uuidv4 } from 'uuid';
 import QRCode from 'react-qr-code';
 
@@ -66,23 +69,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
   useEffect(() => {
     let interval: ReturnType<typeof setInterval>;
     if (gameState.phase === GamePhase.PLAYING && gameState.currentTurn?.isActive) {
-      interval = setInterval(() => {
-        updateState(prev => {
-          if (!prev.currentTurn || !prev.currentTurn.isActive) return prev;
-          
-          const newTime = prev.currentTurn.timeLeft - 1;
-          
-          if (newTime <= 0) {
-             // Time expired: Auto-advance with NO success
-             return calculateNextTurn(prev, false);
-          }
-
-          return {
-            ...prev,
-            currentTurn: { ...prev.currentTurn, timeLeft: newTime }
-          };
-        });
-      }, 1000);
+      interval = setInterval(() => updateState(applyTimerTick), 1000);
     }
     return () => clearInterval(interval);
   }, [gameState.phase, gameState.currentTurn?.isActive, updateState]);
@@ -339,32 +326,17 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
       }
   };
 
-  const pickClue = () => {
-    // Pick a random pending clue
-    const pending = gameState.clues.filter(c => c.status === 'pending');
-    if (pending.length === 0) {
-        alert("No more clues! Game Over.");
-        updateState(prev => ({ ...prev, phase: GamePhase.FINISHED }));
-        return;
-    }
-    const nextClue = pending[Math.floor(Math.random() * pending.length)];
-    
+  // The host's own turn buttons share the rules remote actors go through (applyPlayerAction).
+  // Revealing with no clues left ends the game.
+  const pickClue = () => updateState(prev => applyTurnAction(prev, 'REVEAL_CLUE'));
+  const startTimer = () => updateState(prev => applyTurnAction(prev, 'START_TIMER'));
+  const markResult = (success: boolean) => updateState(prev => applyTurnAction(prev, 'MARK_RESULT', { success }));
+
+  const updatePointsToWin = (points: number, clamp = false) => {
     updateState(prev => ({
         ...prev,
-        currentTurn: prev.currentTurn ? { ...prev.currentTurn, clue: nextClue } : null
+        settings: { ...prev.settings, pointsToWin: clamp ? clampPointsToWin(points) : points }
     }));
-  };
-
-  const startTimer = () => {
-    updateState(prev => ({
-        ...prev,
-        currentTurn: prev.currentTurn ? { ...prev.currentTurn, isActive: true } : null
-    }));
-  };
-
-  // Called when user clicks "Got it" or "Skip"
-  const markResult = (success: boolean) => {
-      updateState(prev => calculateNextTurn(prev, success));
   };
 
   // --- RENDERERS ---
@@ -460,7 +432,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {gameState.teams.map(team => (
-                <div key={team.id} className={`p-4 rounded-2xl bg-white/5 border-2 relative transition-all`} style={{ borderColor: team.color.replace('bg-', '').replace('500', '400') }}>
+                <div key={team.id} className={`p-4 rounded-2xl bg-white/5 border-2 relative transition-all ${teamBorderClass(team.color)}`}>
                     <input 
                         type="text"
                         value={team.name}
@@ -475,11 +447,13 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
                                     <Avatar seed={p.avatarSeed} style={p.avatarStyle} size={32} />
                                     <span>{p.name}</span>
                                 </div>
-                                <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                                    <button 
+                                {/* Always shown on touch screens, which have no hover */}
+                                <div className="flex items-center gap-1 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
+                                    <button
                                         onClick={() => movePlayer(p.id)}
                                         className="p-1 hover:bg-white/10 rounded text-xs text-white/50 hover:text-white"
                                         title="Move to next team"
+                                        aria-label={`Move ${p.name} to the next team`}
                                     >
                                         ➡️
                                     </button>
@@ -487,6 +461,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
                                         onClick={() => kickPlayer(p.id)}
                                         className="p-1 hover:bg-red-500/20 rounded text-xs text-red-400 hover:text-red-300"
                                         title="Kick Player"
+                                        aria-label={`Remove ${p.name}`}
                                     >
                                         ✕
                                     </button>
@@ -512,6 +487,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
                              <span className="text-sm">{p.name}</span>
                              <button 
                                 onClick={(e) => { e.stopPropagation(); kickPlayer(p.id); }}
+                                aria-label={`Remove ${p.name}`}
                                 className="w-4 h-4 flex items-center justify-center rounded-full bg-white/10 hover:bg-red-500 text-[10px] text-white/50 hover:text-white ml-1"
                              >✕</button>
                          </div>
@@ -542,7 +518,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
 
              <div className="bg-dark-800 p-6 rounded-2xl space-y-4">
                 {/* Setup Controls */}
-                <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                     <div>
                         <label className="text-xs uppercase font-bold text-white/40">Category</label>
                         <select 
@@ -565,7 +541,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
                             <option value="Hard">Hard</option>
                         </select>
                     </div>
-                    <div className="col-span-2 md:col-span-1">
+                    <div>
                         <label className="text-xs uppercase font-bold text-white/40">Timer (Sec)</label>
                         <input 
                             type="number" 
@@ -574,9 +550,23 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
                             onChange={(e) => updateRoundTime(parseInt(e.target.value) || 0)}
                             onBlur={(e) => updateRoundTime(parseInt(e.target.value), true)}
                             min={MIN_ROUND_TIME}
-                            max={MAX_ROUND_TIME} 
+                            max={MAX_ROUND_TIME}
                             step={5}
                         />
+                    </div>
+                    <div>
+                        <label className="text-xs uppercase font-bold text-white/40" title="0 = play until the clues run out">Points to Win</label>
+                        <input
+                            type="number"
+                            className="w-full bg-dark-900 p-3 rounded-lg mt-1 border border-white/10"
+                            value={gameState.settings.pointsToWin}
+                            onChange={(e) => updatePointsToWin(parseInt(e.target.value) || 0)}
+                            onBlur={(e) => updatePointsToWin(parseInt(e.target.value), true)}
+                            min={0}
+                            max={MAX_POINTS_TO_WIN}
+                            aria-describedby="points-to-win-hint"
+                        />
+                        <span id="points-to-win-hint" className="text-[10px] text-white/30">0 = no limit</span>
                     </div>
                 </div>
                 
@@ -688,7 +678,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
                 {gameState.clues.map((clue, idx) => (
                     <div key={clue.id} className="flex items-center justify-between bg-white/5 p-3 rounded-lg group">
                         <span className="font-medium">{idx + 1}. {clue.text}</span>
-                        <button onClick={() => removeClue(clue.id)} className="text-white/20 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <button onClick={() => removeClue(clue.id)} aria-label={`Delete clue ${idx + 1}`} className="text-white/20 hover:text-red-400 md:opacity-0 md:group-hover:opacity-100 focus:opacity-100 transition-opacity">
                             Delete
                         </button>
                     </div>
@@ -813,13 +803,16 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
       );
   }
 
+  const winners = winningTeams(gameState.teams);
   return (
       <div className="flex flex-col items-center justify-center min-h-[50vh]">
           <h1 className="text-4xl font-bold">Game Over</h1>
+          <p className="mt-2 text-xl text-white/70">{describeResult(gameState.teams)}</p>
+          {/* Winners stand out; with no points scored nobody is faded */}
           <div className="mt-8 flex gap-8 text-center flex-wrap justify-center">
              {gameState.teams.map(t => (
-                 <div key={t.id}>
-                     <h2 className="text-2xl mb-2">{t.name}</h2>
+                 <div key={t.id} className={winners.length > 0 && !winners.includes(t) ? 'opacity-60' : ''}>
+                     <h2 className={`text-2xl mb-2 ${t.color.replace('bg-', 'text-')}`}>{t.name}</h2>
                      <p className="text-6xl font-black text-brand-400">{t.score}</p>
                  </div>
              ))}

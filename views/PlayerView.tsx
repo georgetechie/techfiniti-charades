@@ -1,6 +1,6 @@
 
 import React from 'react';
-import { REMOVED_MESSAGE, usePlayerGame } from '../services/network';
+import { REMOVED_MESSAGE, describeResult, usePlayerGame } from '../services/network';
 import { Player, GamePhase } from '../types';
 import { Avatar } from '../components/Avatar';
 import { ClueCard } from '../components/ClueCard';
@@ -99,7 +99,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ roomCode, player }) => {
              <div className="relative">
                  <Avatar seed={player.avatarSeed} style={player.avatarStyle} size={120} className="ring-4 ring-brand-500" />
                  {myRealTeamId && (
-                     <div className={`absolute -bottom-2 left-1/2 -translate-x-1/2 px-4 py-1 rounded-full text-xs font-bold uppercase tracking-wider shadow-lg whitespace-nowrap ${myRealTeamId === 'team-a' ? 'bg-pink-500' : 'bg-cyan-500'}`}>
+                     <div className={`absolute -bottom-2 left-1/2 -translate-x-1/2 px-4 py-1 rounded-full text-xs font-bold uppercase tracking-wider shadow-lg whitespace-nowrap ${gameState.teams.find(t => t.id === myRealTeamId)?.color ?? 'bg-brand-500'}`}>
                          {gameState.teams.find(t => t.id === myRealTeamId)?.name}
                      </div>
                  )}
@@ -249,7 +249,15 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ roomCode, player }) => {
           <div className="flex flex-col items-center justify-center min-h-[60vh] text-center space-y-4">
               <div className="text-6xl">🏆</div>
               <h2 className="text-2xl font-bold">Game Finished</h2>
-              <p className="text-white/50">Look at the host screen for results!</p>
+              <p className="text-xl text-white/80">{describeResult(gameState.teams)}</p>
+              <ul className="flex gap-6 flex-wrap justify-center">
+                  {gameState.teams.map(t => (
+                      <li key={t.id} className="text-center">
+                          <div className={`text-xs font-bold uppercase ${t.color.replace('bg-', 'text-')}`}>{t.name}</div>
+                          <div className="text-3xl font-black">{t.score}</div>
+                      </li>
+                  ))}
+              </ul>
               <Button onClick={() => window.location.reload()} variant="secondary" className="mt-4">
                   Main Menu
               </Button>
