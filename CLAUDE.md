@@ -39,7 +39,7 @@ Security rules the host code relies on; keep them when changing it:
 - A per-device join token (localStorage `charades_token_<id>`, checked by `checkJoinToken`) stops someone reusing a visible player id. Tokens are kept outside `GameState` because state is broadcast.
 - The 8-character room code (CSPRNG, in `Landing.tsx`) is the only secret needed to join.
 
-The game rules are **pure exported functions** in `network.ts` (`applyJoin`, `applyPlayerAction`, `calculateNextTurn`, `createInitialState`, `redactStateFor`), tested in `network.test.ts`. Put new host-side rules there, not inside the hooks. `HostView` also changes state directly through `updateState` for the host's own buttons; its `pickClue` / `startTimer` / `markResult` repeat what `applyPlayerAction` does for remote actors, so change both together.
+The game rules are **pure exported functions** in `network.ts` (`applyJoin`, `applyKick`, `startPlaying`, `applyTurnAction`, `applyTimerTick`, `applyPlayerAction`, `calculateNextTurn`, `createInitialState`, `hydrateState`, `redactStateFor`), tested in `network.test.ts`. Put new host-side rules there, not inside the hooks or views. `applyTurnAction` holds the turn rules (reveal, start timer, mark result) with no authorization; `HostView` and `SingleDeviceView` call it for their own buttons, and `applyPlayerAction` calls it after checking that the sender is the current actor (and, for results, that `allowPlayerControl` is on). `settings.pointsToWin` ends the game in `calculateNextTurn`; 0 means no limit.
 
 **Single-device mode** (`SingleDeviceView`) uses no network. It reuses `createInitialState` and `calculateNextTurn` by giving each team one placeholder player as its "actor".
 

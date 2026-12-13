@@ -50,7 +50,7 @@ export interface GameState {
   settings: {
     isLocked: boolean; // New players cannot join
     roundTime: number; // Seconds
-    roundsToWin: number;
+    pointsToWin: number; // The game ends when a team reaches this score; 0 = no limit
     allowPlayerControl: boolean; // Allow actor to mark success/skip
     guessingMessage: string; // Message for teammates
     opposingTeamMessage: string; // Message for opponents
@@ -64,8 +64,6 @@ export type NetworkMessage =
   | { type: 'PLAYER_JOIN'; payload: Player }
   | { type: 'JOIN_ERROR'; payload: { message: string } }
   | { type: 'REQUEST_STATE'; payload: { playerId: string } }
-  | { type: 'PLAYER_LEAVE'; payload: { playerId: string } }
   | { type: 'PLAYER_ACTION'; payload: { action: PlayerActionType; playerId: string; data?: any } }
   | { type: 'GAME_ENDED'; payload: any }
-  | { type: 'PING' } // Player -> host on every heartbeat, so the host can spot a vanished player
-  | { type: 'HOST_ACTION'; payload: any }; // Generic action passed to host
+  | { type: 'PING' }; // Player -> host on every heartbeat, so the host can spot a vanished player

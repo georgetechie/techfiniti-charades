@@ -1,7 +1,7 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { GameState, NetworkMessage, Player, GamePhase, PlayerActionType } from '../types';
-import { TEAM_COLORS, INITIAL_ROUND_TIME, AVATAR_STYLES } from '../constants';
+import { TEAM_COLORS, INITIAL_ROUND_TIME, AVATAR_STYLES, DEFAULT_POINTS_TO_WIN } from '../constants';
 import { v4 as uuidv4 } from 'uuid';
 import { Peer, DataConnection } from 'peerjs';
 
@@ -94,7 +94,7 @@ export const createInitialState = (roomCode: string, mode: 'ONLINE' | 'LOCAL' = 
     settings: {
         isLocked: false,
         roundTime: INITIAL_ROUND_TIME,
-        roundsToWin: 5,
+        pointsToWin: DEFAULT_POINTS_TO_WIN,
         allowPlayerControl: true, // Default true
         guessingMessage: "GUESS NOW!",
         opposingTeamMessage: "Opposing Team Guessing",
@@ -102,15 +102,22 @@ export const createInitialState = (roomCode: string, mode: 'ONLINE' | 'LOCAL' = 
 });
 
 // Helper to merge saved state with defaults to handle schema updates/migrations
-const hydrateState = (saved: any, initial: GameState): GameState => {
+export const hydrateState = (saved: any, initial: GameState): GameState => {
     if (!saved || typeof saved !== 'object') return initial;
     if (!Array.isArray(saved.players) || !Array.isArray(saved.teams) || !Array.isArray(saved.clues)) return initial;
 
-    // Deep merge settings to ensure new flags (like allowPlayerControl) exist
+    // Deep merge settings to ensure new flags (like allowPlayerControl) exist.
+    // roundsToWin was stored but never used; it was replaced by pointsToWin.
+    const { roundsToWin: _unused, ...savedSettings } = saved.settings || {};
     const mergedSettings = {
         ...initial.settings,
-        ...(saved.settings || {})
+        ...savedSettings
     };
+
+    // Saves from before pointsToWin existed had no target, so don't end those games early
+    if (savedSettings.pointsToWin === undefined) {
+        mergedSettings.pointsToWin = 0;
+    }
 
     // Ensure allowPlayerControl is explicitly true if it was undefined (legacy saves)
     if (saved.settings && saved.settings.allowPlayerControl === undefined) {
@@ -128,6 +135,25 @@ const hydrateState = (saved: any, initial: GameState): GameState => {
         teams: mergedTeams,
         settings: mergedSettings
     };
+};
+
+export const MAX_POINTS_TO_WIN = 100;
+// Points target from a form field; 0 means play until the clues run out
+export const clampPointsToWin = (points: number): number =>
+    Number.isFinite(points) ? Math.min(MAX_POINTS_TO_WIN, Math.max(0, Math.round(points))) : 0;
+
+// The teams with the top score, or none if nobody scored
+export const winningTeams = (teams: GameState['teams']): GameState['teams'] => {
+    const best = Math.max(0, ...teams.map(t => t.score));
+    return best === 0 ? [] : teams.filter(t => t.score === best);
+};
+
+// One line for the Game Over screens
+export const describeResult = (teams: GameState['teams']): string => {
+    const winners = winningTeams(teams);
+    if (winners.length === 0) return 'No points scored';
+    if (winners.length === 1) return `${winners[0].name} wins!`;
+    return `It's a tie between ${winners.map(t => t.name).join(' and ')}!`;
 };
 
 export const MIN_ROUND_TIME = 10;
@@ -197,8 +223,15 @@ export const calculateNextTurn = (prev: GameState, success: boolean): GameState 
     const currentTeamIdx = prev.teams.findIndex(t => t.id === prev.currentTurn!.teamId);
     if (currentTeamIdx === -1) return prev;
 
-    // Teams left empty (everyone moved or kicked) are skipped; with nobody left the game ends
     const scored: GameState = { ...prev, teams: newTeams, clues: newClues };
+
+    // The point that reaches the target ends the game
+    const target = prev.settings.pointsToWin;
+    if (success && target > 0 && newTeams[currentTeamIdx].score >= target) {
+        return { ...scored, phase: GamePhase.FINISHED, currentTurn: null };
+    }
+
+    // Teams left empty (everyone moved or kicked) are skipped; with nobody left the game ends
     const nextTeamIdx = nextTeamWithPlayers(newTeams, currentTeamIdx + 1);
     if (nextTeamIdx === -1) return { ...scored, phase: GamePhase.FINISHED, currentTurn: null };
 
@@ -309,18 +342,16 @@ export const checkJoinToken = (
     return known === token ? 'match' : 'mismatch';
 };
 
-// Apply an action sent by a player. `playerId` must come from the connection, never the message.
+// One step of the current turn, with no check of who asked: the host and single-device views call
+// this for their own buttons, and applyPlayerAction calls it once a remote actor is authorized.
 // `random` is injectable so clue selection is deterministic in tests.
-export const applyPlayerAction = (
+export const applyTurnAction = (
     prev: GameState,
-    playerId: string,
     action: unknown,
     actionData?: any,
     random: () => number = Math.random,
 ): GameState => {
-    if (prev.phase !== GamePhase.PLAYING) return prev;
-    // Security: Ensure current turn actor matches requesting player
-    if (!prev.currentTurn || prev.currentTurn.actorId !== playerId) return prev;
+    if (prev.phase !== GamePhase.PLAYING || !prev.currentTurn) return prev;
 
     if (action === 'REVEAL_CLUE') {
         if (prev.currentTurn.clue) return prev;
@@ -337,12 +368,35 @@ export const applyPlayerAction = (
 
     if (action === 'MARK_RESULT') {
         // Must have revealed a clue, otherwise turns could be skipped for free
-        if (prev.settings.allowPlayerControl && prev.currentTurn.clue) {
-            return calculateNextTurn(prev, actionData?.success === true);
-        }
+        if (!prev.currentTurn.clue) return prev;
+        return calculateNextTurn(prev, actionData?.success === true);
     }
 
     return prev;
+};
+
+// One second of the round timer; running out ends the turn without a point
+export const applyTimerTick = (prev: GameState): GameState => {
+    if (!prev.currentTurn || !prev.currentTurn.isActive) return prev;
+    const timeLeft = prev.currentTurn.timeLeft - 1;
+    if (timeLeft <= 0) return calculateNextTurn(prev, false);
+    return { ...prev, currentTurn: { ...prev.currentTurn, timeLeft } };
+};
+
+// Apply an action sent by a player. `playerId` must come from the connection, never the message.
+export const applyPlayerAction = (
+    prev: GameState,
+    playerId: string,
+    action: unknown,
+    actionData?: any,
+    random: () => number = Math.random,
+): GameState => {
+    if (prev.phase !== GamePhase.PLAYING) return prev;
+    // Security: Ensure current turn actor matches requesting player
+    if (!prev.currentTurn || prev.currentTurn.actorId !== playerId) return prev;
+    // Only the host decides results unless it lets the actor do so
+    if (action === 'MARK_RESULT' && !prev.settings.allowPlayerControl) return prev;
+    return applyTurnAction(prev, action, actionData, random);
 };
 
 // Hook for the HOST

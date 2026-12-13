@@ -1,12 +1,15 @@
 
 import React, { useState, useEffect } from 'react';
 import { GameState, GamePhase, Clue, Player } from '../types';
-import { createInitialState, calculateNextTurn, clampRoundTime, startPlaying, MIN_ROUND_TIME, MAX_ROUND_TIME } from '../services/network';
+import {
+  createInitialState, applyTurnAction, applyTimerTick, clampRoundTime, clampPointsToWin, startPlaying,
+  describeResult, winningTeams, MIN_ROUND_TIME, MAX_ROUND_TIME, MAX_POINTS_TO_WIN,
+} from '../services/network';
 import { clampClueCount, generateClues, MAX_CLUES_PER_REQUEST } from '../services/geminiService';
 import { Button } from '../components/Button';
 import { ClueCard } from '../components/ClueCard';
 import { Avatar } from '../components/Avatar';
-import { CATEGORIES, TEAM_COLORS, AVATAR_STYLES } from '../constants';
+import { CATEGORIES, TEAM_COLORS, AVATAR_STYLES, teamBorderClass } from '../constants';
 import { v4 as uuidv4 } from 'uuid';
 
 interface SingleDeviceViewProps {
@@ -53,23 +56,7 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
   useEffect(() => {
     let interval: ReturnType<typeof setInterval>;
     if (gameState.phase === GamePhase.PLAYING && gameState.currentTurn?.isActive) {
-      interval = setInterval(() => {
-        updateState(prev => {
-          if (!prev.currentTurn || !prev.currentTurn.isActive) return prev;
-          
-          const newTime = prev.currentTurn.timeLeft - 1;
-          
-          if (newTime <= 0) {
-             // Time expired
-             return calculateNextTurn(prev, false);
-          }
-
-          return {
-            ...prev,
-            currentTurn: { ...prev.currentTurn, timeLeft: newTime }
-          };
-        });
-      }, 1000);
+      interval = setInterval(() => updateState(applyTimerTick), 1000);
     }
     return () => clearInterval(interval);
   }, [gameState.phase, gameState.currentTurn?.isActive]);
@@ -157,29 +144,10 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
   };
 
   // Game Flow
-  const pickClue = () => {
-      const pending = gameState.clues.filter(c => c.status === 'pending');
-      if (pending.length === 0) {
-          updateState(prev => ({ ...prev, phase: GamePhase.FINISHED }));
-          return;
-      }
-      const nextClue = pending[Math.floor(Math.random() * pending.length)];
-      updateState(prev => ({
-          ...prev,
-          currentTurn: prev.currentTurn ? { ...prev.currentTurn, clue: nextClue } : null
-      }));
-  };
-
-  const startTimer = () => {
-      updateState(prev => ({
-          ...prev,
-          currentTurn: prev.currentTurn ? { ...prev.currentTurn, isActive: true } : null
-      }));
-  };
-
-  const markResult = (success: boolean) => {
-      updateState(prev => calculateNextTurn(prev, success));
-  };
+  // Same turn rules as online play; revealing with no clues left ends the game
+  const pickClue = () => updateState(prev => applyTurnAction(prev, 'REVEAL_CLUE'));
+  const startTimer = () => updateState(prev => applyTurnAction(prev, 'START_TIMER'));
+  const markResult = (success: boolean) => updateState(prev => applyTurnAction(prev, 'MARK_RESULT', { success }));
 
 
   // --- RENDERERS ---
@@ -196,7 +164,7 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
               {/* Game Settings */}
               <div className="bg-dark-800 p-6 rounded-2xl space-y-4 border border-white/5">
                   <h3 className="text-xs uppercase font-bold text-white/40">Settings</h3>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                  <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
                       <div className="col-span-2">
                           <label className="text-xs text-white/50 block mb-1">Category</label>
                           <select className="w-full bg-dark-900 p-2 rounded-lg border border-white/10" value={selectedCategory} onChange={e => setSelectedCategory(e.target.value)}>
@@ -210,6 +178,11 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
                       <div>
                           <label className="text-xs text-white/50 block mb-1">Time (s)</label>
                           <input type="number" className="w-full bg-dark-900 p-2 rounded-lg border border-white/10" value={gameState.settings.roundTime} onChange={e => updateState(p => ({...p, settings: {...p.settings, roundTime: parseInt(e.target.value) || 0}}))} onBlur={e => updateState(p => ({...p, settings: {...p.settings, roundTime: clampRoundTime(parseInt(e.target.value))}}))} min={MIN_ROUND_TIME} max={MAX_ROUND_TIME} step={5} />
+                      </div>
+                      <div>
+                          <label className="text-xs text-white/50 block mb-1" title="0 = play until the clues run out">Points to win</label>
+                          <input type="number" className="w-full bg-dark-900 p-2 rounded-lg border border-white/10" value={gameState.settings.pointsToWin} onChange={e => updateState(p => ({...p, settings: {...p.settings, pointsToWin: parseInt(e.target.value) || 0}}))} onBlur={e => updateState(p => ({...p, settings: {...p.settings, pointsToWin: clampPointsToWin(parseInt(e.target.value))}}))} min={0} max={MAX_POINTS_TO_WIN} aria-describedby="single-points-hint" />
+                          <span id="single-points-hint" className="text-[10px] text-white/30">0 = no limit</span>
                       </div>
                   </div>
               </div>
@@ -225,7 +198,7 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       {gameState.teams.map(team => (
-                          <div key={team.id} className="bg-white/5 rounded-xl p-4 border border-white/5 flex justify-between items-center" style={{ borderColor: team.color.replace('bg-', '').replace('500', '400') }}>
+                          <div key={team.id} className={`bg-white/5 rounded-xl p-4 border flex justify-between items-center ${teamBorderClass(team.color)}`}>
                               <input 
                                 type="text"
                                 value={team.name}
@@ -347,15 +320,17 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
   }
 
   if (gameState.phase === GamePhase.FINISHED) {
+      const winners = winningTeams(gameState.teams);
       return (
         <div className="flex flex-col items-center justify-center min-h-[50vh] text-center space-y-8 animate-in zoom-in">
             <h1 className="text-5xl font-black text-transparent bg-clip-text bg-gradient-to-r from-brand-300 to-brand-500">
                 Game Over!
             </h1>
-            
+            <p className="text-xl text-white/70">{describeResult(gameState.teams)}</p>
+
             <div className="grid grid-cols-2 gap-8">
                {gameState.teams.map(t => (
-                   <div key={t.id} className="bg-dark-800 p-6 rounded-2xl border border-white/10">
+                   <div key={t.id} className={`bg-dark-800 p-6 rounded-2xl border ${winners.includes(t) ? teamBorderClass(t.color) : 'border-white/10'}`}>
                        <h2 className={`text-2xl font-bold mb-2 ${t.color.replace('bg-', 'text-')}`}>{t.name}</h2>
                        <p className="text-7xl font-black text-white">{t.score}</p>
                    </div>
