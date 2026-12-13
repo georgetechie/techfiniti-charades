@@ -59,6 +59,7 @@ import {
   PENDING_CONNECTION_TIMEOUT_MS,
   PLAYER_HEARTBEAT_MS,
   PLAYER_MAX_FAILED_ATTEMPTS,
+  REMOVED_MESSAGE,
   useHostGame,
   usePlayerGame,
 } from './network';
@@ -220,6 +221,83 @@ describe('usePlayerGame reconnects', () => {
     act(() => retryPeer.conns[0].emit('close'));
     tick(PLAYER_HEARTBEAT_MS);
     expect(retryPeer.conns).toHaveLength(2);
+    hook.unmount();
+  });
+});
+
+describe('useHostGame players', () => {
+  const TOKEN = 'token-0123456789';
+
+  // A player connection arriving at the host's peer
+  const incoming = (hostPeer: InstanceType<typeof fake.FakePeer>) => {
+    const conn = new fake.FakeConn();
+    act(() => {
+      hostPeer.emit('connection', conn);
+      conn.open = true;
+      conn.emit('open');
+    });
+    return conn;
+  };
+  const join = (conn: InstanceType<typeof fake.FakeConn>, id: string, token = TOKEN) =>
+    act(() => conn.emit('data', { type: 'PLAYER_JOIN', payload: { ...player, id, name: id, token } }));
+  const ids = (hook: { result: { current: ReturnType<typeof useHostGame> } }) =>
+    hook.result.current.gameState.players.map(p => p.id);
+  const lastMessage = (conn: InstanceType<typeof fake.FakeConn>) => conn.sent[conn.sent.length - 1];
+
+  it('lets one connection join as one player only', () => {
+    const hook = renderHook(() => useHostGame('ROOM1234'));
+    const conn = incoming(fake.peers[0]);
+    join(conn, 'p1');
+    join(conn, 'p2');
+    join(conn, 'p3');
+    expect(ids(hook)).toEqual(['p1']);
+    expect(hook.result.current.connectedIds).toEqual(['p1']);
+    hook.unmount();
+  });
+
+  it('removes a kicked player, closes their connection and refuses them afterwards', () => {
+    const hook = renderHook(() => useHostGame('ROOM1234'));
+    const conn = incoming(fake.peers[0]);
+    join(conn, 'p1');
+    expect(ids(hook)).toEqual(['p1']);
+
+    act(() => hook.result.current.kickPlayer('p1'));
+    expect(ids(hook)).toEqual([]);
+    expect(hook.result.current.connectedIds).toEqual([]);
+    expect(lastMessage(conn)).toEqual({ type: 'JOIN_ERROR', payload: { message: REMOVED_MESSAGE } });
+    tick(500);
+    expect(conn.open).toBe(false);
+
+    const again = incoming(fake.peers[0]);
+    join(again, 'p1');
+    expect(lastMessage(again)).toEqual({ type: 'JOIN_ERROR', payload: { message: REMOVED_MESSAGE } });
+    expect(ids(hook)).toEqual([]);
+    hook.unmount();
+  });
+
+  it('remembers kicked players after the host reloads, until the game is closed', () => {
+    const first = renderHook(() => useHostGame('ROOM1234'));
+    join(incoming(fake.peers[0]), 'p1');
+    act(() => first.result.current.kickPlayer('p1'));
+    first.unmount();
+
+    const reloaded = renderHook(() => useHostGame('ROOM1234'));
+    const conn = incoming(fake.peers[fake.peers.length - 1]);
+    join(conn, 'p1');
+    expect(lastMessage(conn)).toEqual({ type: 'JOIN_ERROR', payload: { message: REMOVED_MESSAGE } });
+
+    act(() => reloaded.result.current.closeGame());
+    expect(localStorage.getItem('host_kicked_ROOM1234')).toBeNull();
+    reloaded.unmount();
+  });
+
+  it('marks a player as away when their connection closes', () => {
+    const hook = renderHook(() => useHostGame('ROOM1234'));
+    const conn = incoming(fake.peers[0]);
+    join(conn, 'p1');
+    act(() => conn.close());
+    expect(hook.result.current.connectedIds).toEqual([]);
+    expect(ids(hook)).toEqual(['p1']);
     hook.unmount();
   });
 });

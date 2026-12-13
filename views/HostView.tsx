@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useRef } from 'react';
-import { useHostGame, calculateNextTurn, applyKick, clampRoundTime, startPlaying, MIN_ROUND_TIME, MAX_ROUND_TIME } from '../services/network';
+import { useHostGame, calculateNextTurn, clampRoundTime, startPlaying, MIN_ROUND_TIME, MAX_ROUND_TIME } from '../services/network';
 import { Player, Clue, GamePhase } from '../types';
 import { clampClueCount, generateClues, MAX_CLUES_PER_REQUEST } from '../services/geminiService';
 import { Button } from '../components/Button';
@@ -21,7 +21,7 @@ interface HostViewProps {
 const LEAVE_DELAY_MS = 600;
 
 export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit, registerExit }) => {
-  const { gameState, updateState, closeGame, hostError } = useHostGame(roomCode);
+  const { gameState, updateState, closeGame, kickPlayer: removePlayer, connectedIds, hostError } = useHostGame(roomCode);
   const [clueCount, setClueCount] = useState(20);
   const [difficulty, setDifficulty] = useState<'Easy' | 'Medium' | 'Hard'>('Medium');
   const [selectedCategory, setSelectedCategory] = useState(CATEGORIES[0]);
@@ -212,9 +212,9 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
   };
 
   const kickPlayer = (playerId: string) => {
-      if (!confirm("Are you sure you want to remove this player from the game?")) return;
+      if (!confirm("Are you sure you want to remove this player from the game? They won't be able to rejoin.")) return;
 
-      updateState(prev => applyKick(prev, playerId));
+      removePlayer(playerId);
   };
 
   // Typing stores the raw number so multi-digit values can be entered; leaving the field clamps it
@@ -375,6 +375,37 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
     </div>
   );
 
+  // Everyone in the game, with who is connected, so the host can spot an absent actor and remove players mid-game
+  const nonHostPlayers = gameState.players.filter(p => !p.isHost);
+  const playersPanel = nonHostPlayers.length > 0 && (
+    <details className="bg-dark-800 rounded-2xl border border-white/5 px-4 py-3">
+      <summary className="text-xs font-bold uppercase tracking-wider text-white/40 cursor-pointer select-none">
+        Players ({connectedIds.filter(id => nonHostPlayers.some(p => p.id === id)).length}/{nonHostPlayers.length} connected)
+      </summary>
+      <ul className="mt-3 flex flex-wrap gap-2">
+        {nonHostPlayers.map(p => {
+          const team = gameState.teams.find(t => t.id === p.teamId);
+          const online = connectedIds.includes(p.id);
+          const acting = gameState.currentTurn?.actorId === p.id;
+          return (
+            <li key={p.id} className={`flex items-center gap-2 bg-white/5 pl-1 pr-1 py-1 rounded-full ${online ? '' : 'opacity-50'}`}>
+              <Avatar seed={p.avatarSeed} style={p.avatarStyle} size={24} />
+              <span className={`w-2 h-2 rounded-full ${team?.color ?? 'bg-white/20'}`} aria-hidden="true"></span>
+              <span className="text-sm">{p.name}{acting && <span className="text-white/50"> (acting)</span>}</span>
+              <span className="text-[10px] uppercase text-white/40">{online ? '' : 'away'}</span>
+              <button
+                onClick={() => kickPlayer(p.id)}
+                className="w-6 h-6 flex items-center justify-center rounded-full hover:bg-red-500/30 text-xs text-red-400"
+                aria-label={`Remove ${p.name}`}
+                title="Remove player"
+              >✕</button>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
+
   if (gameState.phase === GamePhase.LOBBY) {
     // Active players (excluding host)
     const activePlayers = gameState.players.filter(p => !p.isHost);
@@ -503,6 +534,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
     return (
         <div className="max-w-2xl mx-auto space-y-6">
              {hostErrorBanner}
+             {playersPanel}
              <div className="text-center">
                 <h2 className="text-3xl font-bold">Game Setup</h2>
                 <p className="text-white/50">Generate a bank of clues or add your own.</p>
@@ -765,6 +797,8 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
                        </>
                    )}
               </div>
+
+              {playersPanel}
 
               {/* Controls */}
                <div className="flex flex-col items-center gap-2 w-full pt-4 border-t border-white/5 mt-4">

@@ -3,6 +3,7 @@
 // the prompt is built here so this can't be used as a general Gemini relay.
 
 import { checkRateLimit, createKvStore, createMemoryStore, KVLike, withFallback } from '../../services/rateLimit';
+import { sanitizeClues } from '../../services/clueText';
 
 interface Env {
   GEMINI_API_KEY?: string;
@@ -21,6 +22,8 @@ const GLOBAL_WINDOW_MS = 60 * 60_000;
 const memoryStore = createMemoryStore();
 
 const MODEL = 'gemini-2.5-flash';
+// Give up on Gemini after this long rather than hold the request open
+const UPSTREAM_TIMEOUT_MS = 15_000;
 const DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
 
 const json = (body: unknown, status = 200) =>
@@ -73,27 +76,35 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     ? `Generate ${count} distinct, fun, and varied charades words or phrases from a mix of categories (Movies, Actions, Objects, Persons, etc) with ${difficulty} difficulty. ${avoidNote}. Do not duplicate common ones.`
     : `Generate ${count} distinct and fun charades words or phrases for the category "${category}" with ${difficulty} difficulty. ${avoidNote}. Ensure they are suitable for a party game.`;
 
-  const upstream = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: 'You are a fun party game moderator helping generate content for Charades.' }],
-        },
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: { clues: { type: 'ARRAY', items: { type: 'STRING' } } },
-            required: ['clues'],
+  let upstream: Response;
+  try {
+    upstream = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
+      {
+        method: 'POST',
+        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: 'You are a fun party game moderator helping generate content for Charades.' }],
           },
-        },
-      }),
-    },
-  );
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: 'OBJECT',
+              properties: { clues: { type: 'ARRAY', items: { type: 'STRING' } } },
+              required: ['clues'],
+            },
+          },
+        }),
+      },
+    );
+  } catch (err) {
+    // Network failure or timeout reaching Gemini
+    console.error('Gemini request failed', err);
+    return json({ error: 'Upstream AI error' }, 502);
+  }
 
   if (!upstream.ok) {
     console.error('Gemini error', upstream.status, await upstream.text());
@@ -104,10 +115,7 @@ export const onRequestPost: PagesFunction<Env> = async ({ request, env }) => {
     const data: any = await upstream.json();
     const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
     const parsed = JSON.parse(text);
-    const clues = Array.isArray(parsed?.clues)
-      ? parsed.clues.filter((c: unknown): c is string => typeof c === 'string').slice(0, count)
-      : [];
-    return json({ clues });
+    return json({ clues: sanitizeClues(parsed?.clues, count) });
   } catch {
     return json({ error: 'Bad AI response' }, 502);
   }
