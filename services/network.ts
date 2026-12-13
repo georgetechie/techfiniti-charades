@@ -11,6 +11,11 @@ const getPeerId = (code: string) => `${APP_PREFIX}-${code}`;
 
 const MAX_PLAYERS = 20;
 const PERSIST_INTERVAL_MS = 2000;
+// After a host reload the PeerJS broker can keep the old page's id registered for a few seconds
+export const HOST_ID_RETRY_MS = 2000;
+export const MAX_HOST_ID_RETRIES = 15;
+// Players keep their reconnect loop running between these checks
+export const PLAYER_HEARTBEAT_MS = 2000;
 const MAX_NAME_LENGTH = 30;
 const MAX_SEED_LENGTH = 64;
 
@@ -174,6 +179,53 @@ export const JOIN_ERROR_MESSAGES: Record<JoinError, string> = {
     FULL: 'Game is Full',
     LOCKED: 'Game is Locked',
 };
+export const ALREADY_CONNECTED_MESSAGE = 'Player already connected';
+export const ALREADY_EXISTS_MESSAGE = 'Player already exists';
+
+// Whether a JOIN_ERROR should stop the player's automatic reconnects. "Already connected" clears
+// by itself once the host notices the player's previous connection dropped, so keep retrying.
+export const isFatalJoinError = (message: unknown): boolean => message !== ALREADY_CONNECTED_MESSAGE;
+
+// Remove a player from the game. If they were acting, the turn passes to the next teammate
+// (or to the next team if none is left) with a fresh timer, so the game can't get stuck.
+export const applyKick = (prev: GameState, playerId: string): GameState => {
+    const teams = prev.teams.map(t => {
+        const idx = t.playerIds.indexOf(playerId);
+        if (idx === -1) return t;
+        // Removal shifts later players down one place; keep pointing at the same next player
+        const nextPlayerIndex = idx < t.nextPlayerIndex ? t.nextPlayerIndex - 1 : t.nextPlayerIndex;
+        return { ...t, playerIds: t.playerIds.filter(id => id !== playerId), nextPlayerIndex };
+    });
+    const state: GameState = { ...prev, players: prev.players.filter(p => p.id !== playerId), teams };
+
+    const turn = prev.currentTurn;
+    if (!turn || turn.actorId !== playerId) return state;
+
+    // The kicked actor may have seen the clue, so take it out of the deck rather than reuse it
+    const revealed = turn.clue;
+    const clues = revealed
+        ? state.clues.map(c => (c.id === revealed.id ? { ...c, status: 'skipped' as const } : c))
+        : state.clues;
+
+    const team = teams.find(t => t.id === turn.teamId);
+    if (!team || team.playerIds.length === 0) {
+        return calculateNextTurn({ ...state, clues, currentTurn: { ...turn, clue: null } }, false);
+    }
+
+    const idx = team.nextPlayerIndex < team.playerIds.length ? team.nextPlayerIndex : 0;
+    return {
+        ...state,
+        clues,
+        teams: teams.map(t => (t.id === team.id ? { ...t, nextPlayerIndex: (idx + 1) % t.playerIds.length } : t)),
+        currentTurn: {
+            ...turn,
+            actorId: team.playerIds[idx],
+            clue: null,
+            timeLeft: prev.settings.roundTime,
+            isActive: false,
+        },
+    };
+};
 
 // Add a new player (balancing teams) or refresh a returning one. Returning players keep
 // their team and host flag. Always returns a new state object on success.
@@ -327,19 +379,17 @@ export const useHostGame = (roomCode: string) => {
         });
     }, [gameState]);
 
+    // Set when the room's id can't be claimed on the PeerJS broker, so players can't connect
+    const [hostError, setHostError] = useState<string | null>(null);
+
     // Setup Host Peer
     useEffect(() => {
         const peerId = getPeerId(roomCode);
-        console.log('Initializing Host Peer:', peerId);
+        let disposed = false;
+        let retryTimer: ReturnType<typeof setTimeout> | null = null;
+        let retries = 0;
 
-        const peer = new Peer(peerId, { debug: 1 });
-        peerRef.current = peer;
-
-        peer.on('open', (id) => {
-            console.log('Host Online:', id);
-        });
-
-        peer.on('connection', (conn) => {
+        const handleConnection = (conn: DataConnection) => {
             console.log('New Player Connection:', conn.peer);
 
             conn.on('open', () => {
@@ -358,7 +408,7 @@ export const useHostGame = (roomCode: string) => {
                     if (!isValidToken(token)) return;
                     const tokenStatus = checkJoinToken(tokensRef.current, joining.id, token);
                     if (tokenStatus === 'mismatch') {
-                        conn.send({ type: 'JOIN_ERROR', payload: { message: "Player already exists" } });
+                        conn.send({ type: 'JOIN_ERROR', payload: { message: ALREADY_EXISTS_MESSAGE } });
                         setTimeout(() => conn.close(), 500);
                         return;
                     }
@@ -366,7 +416,7 @@ export const useHostGame = (roomCode: string) => {
                     // Refuse to take over a player that another live connection already holds
                     for (const [other, pid] of connPlayerRef.current) {
                         if (pid === joining.id && other !== conn && other.open) {
-                            conn.send({ type: 'JOIN_ERROR', payload: { message: "Player already connected" } });
+                            conn.send({ type: 'JOIN_ERROR', payload: { message: ALREADY_CONNECTED_MESSAGE } });
                             setTimeout(() => conn.close(), 500);
                             return;
                         }
@@ -416,14 +466,42 @@ export const useHostGame = (roomCode: string) => {
                 connectionsRef.current = connectionsRef.current.filter(c => c !== conn);
                 connPlayerRef.current.delete(conn);
             });
-        });
+        };
 
-        peer.on('error', (err) => {
-            console.error('Host Peer Error:', err);
-        });
+        const start = () => {
+            console.log('Initializing Host Peer:', peerId);
+            const peer = new Peer(peerId, { debug: 1 });
+            peerRef.current = peer;
+
+            peer.on('open', (id) => {
+                console.log('Host Online:', id);
+                retries = 0;
+                setHostError(null);
+            });
+
+            peer.on('connection', handleConnection);
+
+            peer.on('error', (err) => {
+                console.error('Host Peer Error:', err);
+                // A reload (or React StrictMode's remount) can find the broker still holding this
+                // id for the previous page. It is released shortly, so claim it again.
+                if (err.type !== 'unavailable-id' || disposed) return;
+                peer.destroy();
+                if (retries >= MAX_HOST_ID_RETRIES) {
+                    setHostError('Players can\'t connect: this room is already open in another window or tab.');
+                    return;
+                }
+                retries++;
+                retryTimer = setTimeout(start, HOST_ID_RETRY_MS);
+            });
+        };
+
+        start();
 
         return () => {
-            peer.destroy();
+            disposed = true;
+            if (retryTimer) clearTimeout(retryTimer);
+            peerRef.current?.destroy();
         };
     }, [roomCode]);
 
@@ -449,7 +527,7 @@ export const useHostGame = (roomCode: string) => {
         setGameState(prev => updater(prev));
     }, []);
 
-    return { gameState, updateState, closeGame };
+    return { gameState, updateState, closeGame, hostError };
 };
 
 // Hook for the PLAYER
@@ -462,6 +540,10 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
 
     const peerRef = useRef<Peer | null>(null);
     const connRef = useRef<DataConnection | null>(null);
+    // Set when the host refused us for good or ended the game. A ref, not the `error` state,
+    // because the reconnect handlers below are created once per connection attempt and would
+    // otherwise keep seeing the value `error` had at that time.
+    const stoppedRef = useRef(false);
 
     // Sync ref
     useEffect(() => {
@@ -483,9 +565,11 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
 
         const peer = new Peer();
         peerRef.current = peer;
+        // A manual reconnect starts over, even after a fatal error
+        stoppedRef.current = false;
 
         const connectToHost = () => {
-            if (connRef.current?.open) return;
+            if (stoppedRef.current || connRef.current?.open) return;
 
             console.log('Connecting to host...');
             const hostId = getPeerId(roomCode);
@@ -508,10 +592,12 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
                     setIsConnected(true);
                 }
                 if (msg.type === 'JOIN_ERROR') {
+                    if (isFatalJoinError(msg.payload?.message)) stoppedRef.current = true;
                     setError(msg.payload.message);
                     conn.close();
                 }
                 if (msg.type === 'GAME_ENDED') {
+                    stoppedRef.current = true;
                     setGameState(prev => prev ? { ...prev, phase: GamePhase.FINISHED } : null);
                     setError("Host ended the game.");
                     conn.close();
@@ -555,10 +641,9 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
 
         // Auto-reconnect logic handles both visibility (tab switching) and focus (window activation)
         const handleReconnection = () => {
+            if (stoppedRef.current) return;
             if (document.visibilityState === 'visible') {
                 console.log('App gained focus/visibility. Checking connection...');
-                // Clear transient errors/warnings to allow UI to show connecting state
-                if (error && error.includes("Connection lost")) setError(null);
 
                 if (peer.disconnected && !peer.destroyed) {
                     console.log('Peer disconnected, attempting reconnect...');
@@ -575,15 +660,7 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
         window.addEventListener('focus', handleReconnection);
 
         const interval = setInterval(() => {
-            if (peer.destroyed) return;
-
-            // Fatal errors stop retries (only explicit game over/lock states)
-            if (error && (error.includes("Locked") || error.includes("ended"))) return;
-
-            // If we have a generic "Host not found" error, clear it to allow retry
-            if (error === "Host not found. Check room code.") {
-                setError(null);
-            }
+            if (peer.destroyed || stoppedRef.current) return;
 
             if (peer.disconnected && !peer.destroyed) {
                 console.log('Heartbeat: Peer disconnected, reconnecting...');
@@ -599,7 +676,7 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
                     connRef.current.send({ type: 'REQUEST_STATE', payload: { playerId: currentPlayer.id } });
                 }
             }
-        }, 2000); // Check every 2 seconds
+        }, PLAYER_HEARTBEAT_MS);
 
         return () => {
             document.removeEventListener('visibilitychange', handleReconnection);

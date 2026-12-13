@@ -4,11 +4,14 @@ import { LandingView } from './views/Landing';
 import { HostView } from './views/HostView';
 import { PlayerView } from './views/PlayerView';
 import { SingleDeviceView } from './views/SingleDeviceView';
+import { clearHostSession, loadHostSession, saveHostSession } from './services/session';
 
 export default function App() {
-  const [role, setRole] = useState<'NONE' | 'HOST' | 'PLAYER' | 'SINGLE'>('NONE');
-  const [roomCode, setRoomCode] = useState<string>('');
-  const [playerInfo, setPlayerInfo] = useState<Player | null>(null);
+  // A host that reloads goes straight back to its room; its game state is restored by useHostGame
+  const [restored] = useState(loadHostSession);
+  const [role, setRole] = useState<'NONE' | 'HOST' | 'PLAYER' | 'SINGLE'>(restored ? 'HOST' : 'NONE');
+  const [roomCode, setRoomCode] = useState<string>(restored?.roomCode ?? '');
+  const [playerInfo, setPlayerInfo] = useState<Player | null>(restored?.player ?? null);
   
   // Initialize from URL immediately to ensure child components get the prop on first render
   const [initialJoinCode] = useState<string>(() => {
@@ -20,6 +23,7 @@ export default function App() {
   });
 
   const handleHostCreate = (code: string, hostPlayer: Player) => {
+    saveHostSession({ roomCode: code, player: hostPlayer });
     setRoomCode(code);
     setPlayerInfo(hostPlayer);
     setRole('HOST');
@@ -36,6 +40,7 @@ export default function App() {
   };
 
   const handleLeave = () => {
+    clearHostSession();
     setRole('NONE');
     setRoomCode('');
     setPlayerInfo(null);
@@ -69,7 +74,7 @@ export default function App() {
           />
         )}
         {role === 'HOST' && playerInfo && (
-          <HostView roomCode={roomCode} hostPlayer={playerInfo} />
+          <HostView roomCode={roomCode} hostPlayer={playerInfo} onExit={handleLeave} />
         )}
         {role === 'PLAYER' && playerInfo && (
           <PlayerView roomCode={roomCode} player={playerInfo} />

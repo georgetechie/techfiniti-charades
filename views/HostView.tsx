@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useRef } from 'react';
-import { useHostGame, calculateNextTurn } from '../services/network';
+import { useHostGame, calculateNextTurn, applyKick } from '../services/network';
 import { Player, Clue, GamePhase } from '../types';
 import { generateClues } from '../services/geminiService';
 import { Button } from '../components/Button';
@@ -12,10 +12,11 @@ import QRCode from 'react-qr-code';
 interface HostViewProps {
   roomCode: string;
   hostPlayer: Player;
+  onExit: () => void;
 }
 
-export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer }) => {
-  const { gameState, updateState } = useHostGame(roomCode);
+export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit }) => {
+  const { gameState, updateState, hostError } = useHostGame(roomCode);
   const [clueCount, setClueCount] = useState(20);
   const [difficulty, setDifficulty] = useState<'Easy' | 'Medium' | 'Hard'>('Medium');
   const [selectedCategory, setSelectedCategory] = useState(CATEGORIES[0]);
@@ -196,30 +197,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer }) => {
   const kickPlayer = (playerId: string) => {
       if (!confirm("Are you sure you want to remove this player from the game?")) return;
 
-      updateState(prev => {
-          // 1. Remove from global players list
-          const newPlayers = prev.players.filter(p => p.id !== playerId);
-
-          // 2. Remove from teams
-          const newTeams = prev.teams.map(t => ({
-              ...t,
-              playerIds: t.playerIds.filter(id => id !== playerId)
-          }));
-
-          // 3. Handle active turn
-          let newTurn = prev.currentTurn;
-          if (prev.currentTurn && prev.currentTurn.actorId === playerId) {
-              // If actor kicked, we just cancel the turn. Host can press "Force Next".
-              newTurn = { ...prev.currentTurn, isActive: false, timeLeft: 0 }; 
-          }
-
-          return {
-              ...prev,
-              players: newPlayers,
-              teams: newTeams,
-              currentTurn: newTurn
-          };
-      });
+      updateState(prev => applyKick(prev, playerId));
   };
 
   const updateRoundTime = (seconds: number) => {
@@ -403,6 +381,12 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer }) => {
 
   // --- RENDERERS ---
 
+  const hostErrorBanner = hostError && (
+    <div role="alert" className="bg-red-500/90 text-white text-sm font-bold px-4 py-3 rounded-xl text-center">
+      {hostError}
+    </div>
+  );
+
   if (gameState.phase === GamePhase.LOBBY) {
     // Active players (excluding host)
     const activePlayers = gameState.players.filter(p => !p.isHost);
@@ -410,6 +394,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer }) => {
 
     return (
       <div className="space-y-6">
+        {hostErrorBanner}
         <div className="flex flex-col md:flex-row justify-between items-center gap-4">
              <div className="bg-dark-800 px-6 py-4 rounded-3xl border border-white/5 text-center flex-1 w-full md:w-auto flex flex-col items-center">
                 <div className="flex gap-4 items-center mb-4">
@@ -529,6 +514,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer }) => {
   if (gameState.phase === GamePhase.SETUP) {
     return (
         <div className="max-w-2xl mx-auto space-y-6">
+             {hostErrorBanner}
              <div className="text-center">
                 <h2 className="text-3xl font-bold">Game Setup</h2>
                 <p className="text-white/50">Generate a bank of clues or add your own.</p>
@@ -707,6 +693,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer }) => {
 
       return (
           <div className="flex flex-col h-full space-y-6">
+              {hostErrorBanner}
               {/* Scoreboard */}
               <div className="flex gap-4 justify-between bg-dark-800 p-4 rounded-xl overflow-x-auto">
                   {gameState.teams.map(t => (
@@ -814,7 +801,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer }) => {
                  </div>
              ))}
           </div>
-          <Button className="mt-12" onClick={() => window.location.reload()}>Back to Menu</Button>
+          <Button className="mt-12" onClick={onExit}>Back to Menu</Button>
       </div>
   );
 };
