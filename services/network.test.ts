@@ -10,11 +10,15 @@ import {
   isFatalJoinError,
   calculateNextTurn,
   checkJoinToken,
+  clampRoundTime,
   createInitialState,
+  MAX_ROUND_TIME,
+  MIN_ROUND_TIME,
+  startPlaying,
   redactStateFor,
   sanitizeJoinPayload,
 } from './network';
-import { AVATAR_STYLES } from '../constants';
+import { AVATAR_STYLES, INITIAL_ROUND_TIME } from '../constants';
 import { GamePhase, GameState } from '../types';
 
 const playingState = (): GameState => {
@@ -106,11 +110,60 @@ describe('calculateNextTurn', () => {
     expect(state).toEqual(snapshot);
   });
 
-  // Documents a known edge case: a team with no players yields an undefined actor.
-  it('produces an undefined actor when the next team is empty', () => {
+  it('skips a team that has no players', () => {
     const state = playingState();
     state.teams[1] = { ...state.teams[1], playerIds: [] };
-    expect(calculateNextTurn(state, true).currentTurn?.actorId).toBeUndefined();
+    const next = calculateNextTurn(state, true);
+    expect(next.currentTurn?.teamId).toBe(state.teams[0].id);
+    expect(next.currentTurn?.actorId).toBe('a2');
+    expect(next.teams[0].score).toBe(1);
+  });
+
+  it('ends the game when no team has players left', () => {
+    const state = playingState();
+    state.teams = state.teams.map(t => ({ ...t, playerIds: [] }));
+    const next = calculateNextTurn(state, false);
+    expect(next.phase).toBe(GamePhase.FINISHED);
+    expect(next.currentTurn).toBeNull();
+  });
+
+  it('never starts a turn shorter than the minimum round time', () => {
+    const state = playingState();
+    state.settings.roundTime = 0;
+    expect(calculateNextTurn(state, false).currentTurn?.timeLeft).toBe(MIN_ROUND_TIME);
+  });
+});
+
+describe('startPlaying', () => {
+  const lobbyWith = (counts: number[]): GameState => {
+    const base = createInitialState('ROOM1234');
+    const teams = counts.map((n, i) => ({
+      ...(base.teams[i] ?? { ...base.teams[0], id: `t${i}` }),
+      playerIds: Array.from({ length: n }, (_, j) => `p${i}-${j}`),
+    }));
+    return { ...base, phase: GamePhase.SETUP, teams };
+  };
+
+  it('starts with the first team that has players and advances its rotation', () => {
+    const state = lobbyWith([0, 2, 1]);
+    const next = startPlaying(state);
+    expect(next.phase).toBe(GamePhase.PLAYING);
+    expect(next.currentTurn).toMatchObject({ teamId: state.teams[1].id, actorId: 'p1-0', roundNumber: 1, clue: null, isActive: false });
+    expect(next.teams[1].nextPlayerIndex).toBe(1);
+  });
+
+  it('does nothing unless at least two teams have players', () => {
+    const state = lobbyWith([3, 0]);
+    expect(startPlaying(state)).toBe(state);
+  });
+});
+
+describe('clampRoundTime', () => {
+  it('keeps the round time within limits and replaces a blank value', () => {
+    expect(clampRoundTime(0)).toBe(MIN_ROUND_TIME);
+    expect(clampRoundTime(5000)).toBe(MAX_ROUND_TIME);
+    expect(clampRoundTime(45)).toBe(45);
+    expect(clampRoundTime(NaN)).toBe(INITIAL_ROUND_TIME);
   });
 });
 
@@ -221,18 +274,26 @@ describe('applyJoin', () => {
     expect(lobby).toEqual(snapshot);
   });
 
-  it('keeps team and host flag for a returning player, updating the rest', () => {
+  it('keeps the team of a returning player, updating the rest', () => {
     const state = playingState();
-    state.players[0] = { ...state.players[0], isHost: true };
-    const rejoin = { ...joiner('a1'), name: 'Renamed', isHost: false };
+    const rejoin = { ...joiner('a1'), name: 'Renamed' };
     const { state: next, error } = applyJoin(state, rejoin);
     expect(error).toBeUndefined();
     const a1 = next.players.find(p => p.id === 'a1')!;
     expect(a1.name).toBe('Renamed');
-    expect(a1.isHost).toBe(true);
+    expect(a1.isHost).toBe(false);
     expect(a1.teamId).toBe(state.teams[0].id);
     expect(next.players).toHaveLength(state.players.length);
     expect(next.teams[0].playerIds).toEqual(['a1', 'a2']);
+  });
+
+  it("refuses a join that uses the host's id", () => {
+    const state = playingState();
+    state.players.push({ id: 'host', name: 'Host', avatarSeed: 's', avatarStyle: 'bottts', isHost: true });
+    const { state: next, error } = applyJoin(state, joiner('host'));
+    expect(error).toBe('HOST_ID');
+    expect(next).toBe(state);
+    expect(isFatalJoinError(JOIN_ERROR_MESSAGES.HOST_ID)).toBe(true);
   });
 
   it('rejects new players when locked but lets returning players back in', () => {

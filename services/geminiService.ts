@@ -13,6 +13,14 @@ const shuffle = <T>(array: T[]): T[] => {
   return newArray;
 };
 
+// /api/clues accepts at most this many per request, so it is also the most the UI offers
+export const MAX_CLUES_PER_REQUEST = 50;
+const DEFAULT_CLUE_COUNT = 20;
+
+// Clue amount from a form field (which may be blank, so NaN)
+export const clampClueCount = (n: number): number =>
+  Number.isFinite(n) ? Math.min(MAX_CLUES_PER_REQUEST, Math.max(1, Math.round(n))) : DEFAULT_CLUE_COUNT;
+
 export interface GenerateCluesResult {
   clues: Clue[];
   /** Set when fewer clues than requested were produced; safe to show to the user. */
@@ -34,6 +42,7 @@ const describeFailure = (error: unknown): string => {
         : 'Too many clue requests right now. Try again in a minute.';
     }
     if (error.status === 503) return 'AI clues are not available right now.';
+    if (error.status === 400) return 'The clue request was invalid.';
   }
   return "Couldn't reach the AI clue generator.";
 };
@@ -44,7 +53,7 @@ export const generateClues = async (
   difficulty: 'Easy' | 'Medium' | 'Hard',
   avoidList: string[] = []
 ): Promise<GenerateCluesResult> => {
-  
+  count = clampClueCount(count);
   const avoidSet = new Set(avoidList.map(t => t.toLowerCase()));
 
   // 1. Try to fetch from local predefined list first for speed and reliability

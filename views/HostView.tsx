@@ -1,8 +1,8 @@
 
 import React, { useState, useEffect, useRef } from 'react';
-import { useHostGame, calculateNextTurn, applyKick } from '../services/network';
+import { useHostGame, calculateNextTurn, applyKick, clampRoundTime, startPlaying, MIN_ROUND_TIME, MAX_ROUND_TIME } from '../services/network';
 import { Player, Clue, GamePhase } from '../types';
-import { generateClues } from '../services/geminiService';
+import { clampClueCount, generateClues, MAX_CLUES_PER_REQUEST } from '../services/geminiService';
 import { Button } from '../components/Button';
 import { Avatar } from '../components/Avatar';
 import { CATEGORIES, TEAM_COLORS } from '../constants';
@@ -13,10 +13,15 @@ interface HostViewProps {
   roomCode: string;
   hostPlayer: Player;
   onExit: () => void;
+  /** Receives the function that ends the game for everyone and then leaves, for the app header's Exit. */
+  registerExit?: (leave: (() => void) | null) => void;
 }
 
-export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit }) => {
-  const { gameState, updateState, hostError } = useHostGame(roomCode);
+// Long enough for GAME_ENDED to reach the players before the page navigates away
+const LEAVE_DELAY_MS = 600;
+
+export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit, registerExit }) => {
+  const { gameState, updateState, closeGame, hostError } = useHostGame(roomCode);
   const [clueCount, setClueCount] = useState(20);
   const [difficulty, setDifficulty] = useState<'Easy' | 'Medium' | 'Hard'>('Medium');
   const [selectedCategory, setSelectedCategory] = useState(CATEGORIES[0]);
@@ -44,6 +49,18 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Leaving ends the game for the players (otherwise they keep retrying) and clears the saved state
+  const leave = () => {
+    closeGame();
+    setTimeout(onExit, LEAVE_DELAY_MS);
+  };
+  const leaveRef = useRef(leave);
+  leaveRef.current = leave;
+  useEffect(() => {
+    registerExit?.(() => leaveRef.current());
+    return () => registerExit?.(null);
+  }, [registerExit]);
 
   // Timer Logic
   useEffect(() => {
@@ -200,10 +217,11 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
       updateState(prev => applyKick(prev, playerId));
   };
 
-  const updateRoundTime = (seconds: number) => {
+  // Typing stores the raw number so multi-digit values can be entered; leaving the field clamps it
+  const updateRoundTime = (seconds: number, clamp = false) => {
     updateState(prev => ({
         ...prev,
-        settings: { ...prev.settings, roundTime: seconds }
+        settings: { ...prev.settings, roundTime: clamp ? clampRoundTime(seconds) : seconds }
     }));
   };
 
@@ -250,7 +268,9 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
     // Get existing clues to avoid duplicates
     const existingTexts = gameState.clues.map(c => c.text);
     
-    const { clues: newClues, warning } = await generateClues(selectedCategory, clueCount, difficulty, existingTexts);
+    const count = clampClueCount(clueCount);
+    setClueCount(count);
+    const { clues: newClues, warning } = await generateClues(selectedCategory, count, difficulty, existingTexts);
     
     if (newClues.length > 0) {
       updateState(prev => ({ 
@@ -303,41 +323,9 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
 
   const beginPlaying = () => {
     if (gameState.clues.length === 0) return alert("Add some clues first!");
-    
-    // START ROTATION: Always start with Team 0
-    const firstTeamIndex = 0;
-    const firstTeam = gameState.teams[firstTeamIndex];
-    
-    if (firstTeam.playerIds.length === 0) return alert("Teams need players!");
-    
-    // Get correct player index for this team
-    let currentPlayerIndex = firstTeam.nextPlayerIndex || 0;
-    if (currentPlayerIndex >= firstTeam.playerIds.length) {
-        currentPlayerIndex = 0; 
-    }
-
-    const firstPlayerId = firstTeam.playerIds[currentPlayerIndex];
-
-    // Increment index for next time this team plays
-    const nextIndex = (currentPlayerIndex + 1) % firstTeam.playerIds.length;
-    
-    const updatedTeams = gameState.teams.map((t, idx) => 
-        idx === firstTeamIndex ? { ...t, nextPlayerIndex: nextIndex } : t
-    );
-
-    updateState(prev => ({
-        ...prev,
-        phase: GamePhase.PLAYING,
-        teams: updatedTeams,
-        currentTurn: {
-            teamId: firstTeam.id,
-            actorId: firstPlayerId,
-            clue: null,
-            timeLeft: prev.settings.roundTime,
-            isActive: false,
-            roundNumber: 1
-        }
-    }));
+    // Same check startPlaying makes, so the host learns why nothing happened
+    if (startPlaying(gameState) === gameState) return alert("At least two teams need players!");
+    updateState(startPlaying);
   };
 
   // Manual next turn (e.g. forced)
@@ -551,9 +539,10 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
                             type="number" 
                             className="w-full bg-dark-900 p-3 rounded-lg mt-1 border border-white/10"
                             value={gameState.settings.roundTime}
-                            onChange={(e) => updateRoundTime(parseInt(e.target.value) || 30)}
-                            min={10} 
-                            max={300} 
+                            onChange={(e) => updateRoundTime(parseInt(e.target.value) || 0)}
+                            onBlur={(e) => updateRoundTime(parseInt(e.target.value), true)}
+                            min={MIN_ROUND_TIME}
+                            max={MAX_ROUND_TIME} 
                             step={5}
                         />
                     </div>
@@ -606,7 +595,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
                 <div className="flex gap-2 items-end pt-2 border-t border-white/5 mt-4">
                     <div className="flex-1">
                          <label className="text-xs uppercase font-bold text-white/40">Amount</label>
-                         <input type="number" value={clueCount} onChange={(e) => setClueCount(parseInt(e.target.value))} className="w-full bg-dark-900 p-3 rounded-lg mt-1 border border-white/10" min={1} max={100} />
+                         <input type="number" value={Number.isFinite(clueCount) ? clueCount : ''} onChange={(e) => setClueCount(parseInt(e.target.value))} onBlur={() => setClueCount(clampClueCount(clueCount))} className="w-full bg-dark-900 p-3 rounded-lg mt-1 border border-white/10" min={1} max={MAX_CLUES_PER_REQUEST} />
                     </div>
                     <Button onClick={generateGameClues} disabled={isGenerating} className="flex-1 h-[50px]">
                         {isGenerating ? 'Generating...' : 'Generate with AI'}
@@ -801,7 +790,7 @@ export const HostView: React.FC<HostViewProps> = ({ roomCode, hostPlayer, onExit
                  </div>
              ))}
           </div>
-          <Button className="mt-12" onClick={onExit}>Back to Menu</Button>
+          <Button className="mt-12" onClick={leave}>Back to Menu</Button>
       </div>
   );
 };

@@ -1,8 +1,8 @@
 
 import React, { useState, useEffect } from 'react';
 import { GameState, GamePhase, Clue, Player } from '../types';
-import { createInitialState, calculateNextTurn } from '../services/network';
-import { generateClues } from '../services/geminiService';
+import { createInitialState, calculateNextTurn, clampRoundTime, startPlaying, MIN_ROUND_TIME, MAX_ROUND_TIME } from '../services/network';
+import { clampClueCount, generateClues, MAX_CLUES_PER_REQUEST } from '../services/geminiService';
 import { Button } from '../components/Button';
 import { ClueCard } from '../components/ClueCard';
 import { Avatar } from '../components/Avatar';
@@ -140,7 +140,9 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
     if (gameState.teams.length < 2) return alert("Need at least 2 teams!");
 
     setIsGenerating(true);
-    const { clues: newClues, warning } = await generateClues(selectedCategory, clueCount, difficulty, []);
+    const count = clampClueCount(clueCount);
+    setClueCount(count);
+    const { clues: newClues, warning } = await generateClues(selectedCategory, count, difficulty, []);
 
     // Nothing to play with: stay on the setup screen so the host can retry or pick another category
     if (newClues.length === 0) {
@@ -148,31 +150,8 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
       return alert(warning ?? 'No clues could be generated.');
     }
     
-    updateState(prev => {
-         // Setup first turn logic
-         const firstTeam = prev.teams[0];
-         // Ensure we have a valid actor (dummy player)
-         const firstPlayerId = firstTeam.playerIds[0];
-         
-         const updatedTeams = prev.teams.map((t, idx) => 
-            idx === 0 ? { ...t, nextPlayerIndex: 1 } : t
-         );
-
-         return {
-            ...prev,
-            phase: GamePhase.PLAYING,
-            clues: newClues,
-            teams: updatedTeams,
-            currentTurn: {
-                teamId: firstTeam.id,
-                actorId: firstPlayerId,
-                clue: null,
-                timeLeft: prev.settings.roundTime,
-                isActive: false,
-                roundNumber: 1
-            }
-         };
-    });
+    // Each team has its placeholder actor, so this always starts
+    updateState(prev => startPlaying({ ...prev, clues: newClues }));
     setIsGenerating(false);
     if (warning) alert(warning);
   };
@@ -226,11 +205,11 @@ export const SingleDeviceView: React.FC<SingleDeviceViewProps> = ({ onExit }) =>
                       </div>
                       <div>
                           <label className="text-xs text-white/50 block mb-1">Questions</label>
-                          <input type="number" className="w-full bg-dark-900 p-2 rounded-lg border border-white/10" value={clueCount} onChange={e => setClueCount(Number(e.target.value))} />
+                          <input type="number" className="w-full bg-dark-900 p-2 rounded-lg border border-white/10" value={Number.isFinite(clueCount) ? clueCount : ''} onChange={e => setClueCount(parseInt(e.target.value))} onBlur={() => setClueCount(clampClueCount(clueCount))} min={1} max={MAX_CLUES_PER_REQUEST} />
                       </div>
                       <div>
                           <label className="text-xs text-white/50 block mb-1">Time (s)</label>
-                          <input type="number" className="w-full bg-dark-900 p-2 rounded-lg border border-white/10" value={gameState.settings.roundTime} onChange={e => updateState(p => ({...p, settings: {...p.settings, roundTime: Number(e.target.value)}}))} step={5} />
+                          <input type="number" className="w-full bg-dark-900 p-2 rounded-lg border border-white/10" value={gameState.settings.roundTime} onChange={e => updateState(p => ({...p, settings: {...p.settings, roundTime: parseInt(e.target.value) || 0}}))} onBlur={e => updateState(p => ({...p, settings: {...p.settings, roundTime: clampRoundTime(parseInt(e.target.value))}}))} min={MIN_ROUND_TIME} max={MAX_ROUND_TIME} step={5} />
                       </div>
                   </div>
               </div>

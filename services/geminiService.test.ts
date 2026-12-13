@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { generateClues } from './geminiService';
+import { clampClueCount, generateClues, MAX_CLUES_PER_REQUEST } from './geminiService';
 import { PREDEFINED_CLUES } from '../data/clues';
 
 // A category with no built-in clues forces every request through the AI endpoint
@@ -74,11 +74,32 @@ describe('generateClues', () => {
   it('keeps the built-in clues it found and says how many were added when the AI top-up fails', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     mockFetch(() => json({}, { status: 503 }));
+    // Leave 10 built-in clues unused so the built-ins cover only part of the request
     const category = Object.keys(PREDEFINED_CLUES)[0];
-    const available = PREDEFINED_CLUES[category].length;
-    const result = await generateClues(category, available + 5, 'Easy');
-    expect(result.clues).toHaveLength(available);
-    expect(result.warning).toBe(`AI clues are not available right now. Only ${available} of ${available + 5} clues were added.`);
+    const alreadyInGame = PREDEFINED_CLUES[category].slice(10);
+    const result = await generateClues(category, 15, 'Easy', alreadyInGame);
+    expect(result.clues).toHaveLength(10);
+    expect(result.warning).toBe('AI clues are not available right now. Only 10 of 15 clues were added.');
+  });
+
+  it('never asks the API for more clues than it accepts in one request', async () => {
+    const fetchFn = mockFetch(() => json({ clues: [] }));
+    await generateClues(AI_ONLY, 100, 'Easy');
+    const body = JSON.parse((fetchFn.mock.calls[0] as any)[1].body);
+    expect(body.count).toBe(MAX_CLUES_PER_REQUEST);
+  });
+
+  it('turns a blank or out-of-range amount into a valid one', () => {
+    expect(clampClueCount(NaN)).toBe(20);
+    expect(clampClueCount(0)).toBe(1);
+    expect(clampClueCount(500)).toBe(MAX_CLUES_PER_REQUEST);
+  });
+
+  it('explains a rejected request (400) instead of blaming the network', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockFetch(() => json({}, { status: 400 }));
+    const result = await generateClues(AI_ONLY, 5, 'Easy');
+    expect(result.warning).toBe('The clue request was invalid. No clues were added.');
   });
 
   it('never emits "Fallback Clue" placeholders', async () => {

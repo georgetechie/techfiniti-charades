@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useState, useRef } from 'react';
 import { Player, GamePhase } from './types';
 import { LandingView } from './views/Landing';
 import { HostView } from './views/HostView';
@@ -39,6 +39,10 @@ export default function App() {
       setRole('SINGLE');
   };
 
+  // Set by HostView: ends the game for the players before leaving
+  const hostExitRef = useRef<(() => void) | null>(null);
+  const registerHostExit = useCallback((leave: (() => void) | null) => { hostExitRef.current = leave; }, []);
+
   const handleLeave = () => {
     clearHostSession();
     setRole('NONE');
@@ -57,7 +61,7 @@ export default function App() {
         {role !== 'NONE' && (
              <div className="flex items-center gap-4">
                  {role !== 'SINGLE' && <span className="hidden sm:inline-block text-sm text-white/50">Room: <strong className="text-white">{roomCode}</strong></span>}
-                 <button onClick={handleLeave} className="text-xs bg-white/10 hover:bg-white/20 px-3 py-1 rounded-full transition-colors">
+                 <button onClick={() => (role === 'HOST' && hostExitRef.current ? hostExitRef.current() : handleLeave())} className="text-xs bg-white/10 hover:bg-white/20 px-3 py-1 rounded-full transition-colors">
                     Exit
                  </button>
              </div>
@@ -74,7 +78,7 @@ export default function App() {
           />
         )}
         {role === 'HOST' && playerInfo && (
-          <HostView roomCode={roomCode} hostPlayer={playerInfo} onExit={handleLeave} />
+          <HostView roomCode={roomCode} hostPlayer={playerInfo} onExit={handleLeave} registerExit={registerHostExit} />
         )}
         {role === 'PLAYER' && playerInfo && (
           <PlayerView roomCode={roomCode} player={playerInfo} />
