@@ -27,6 +27,9 @@ jobs:
       - name: Typecheck
         run: npx tsc --noEmit
 
+      - name: Typecheck Pages Functions
+        run: npx tsc --noEmit -p functions
+
       - name: Test
         run: npm test
 

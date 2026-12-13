@@ -1,6 +1,6 @@
 
 import React from 'react';
-import { usePlayerGame } from '../services/network';
+import { REMOVED_MESSAGE, usePlayerGame } from '../services/network';
 import { Player, GamePhase } from '../types';
 import { Avatar } from '../components/Avatar';
 import { ClueCard } from '../components/ClueCard';
@@ -14,6 +14,19 @@ interface PlayerViewProps {
 
 export const PlayerView: React.FC<PlayerViewProps> = ({ roomCode, player }) => {
   const { gameState, sendAction, error, isConnected, reconnect } = usePlayerGame(roomCode, player);
+
+  if (error === REMOVED_MESSAGE) {
+      return (
+          <div className="flex flex-col items-center justify-center min-h-[60vh] text-center space-y-4">
+              <div className="text-6xl text-gray-500">🚫</div>
+              <h2 className="text-2xl font-bold">You have been removed</h2>
+              <p className="text-white/50">{REMOVED_MESSAGE}</p>
+              <Button onClick={() => { window.location.href = window.location.pathname; }} variant="secondary" className="mt-4">
+                  Back to Menu
+              </Button>
+          </div>
+      );
+  }
 
   if (error) {
       return (

@@ -17,6 +17,10 @@ export const MAX_HOST_ID_RETRIES = 15;
 export const HOST_RECONNECTING_MESSAGE = 'Lost connection to the server. Reconnecting…';
 // Players keep their reconnect loop running between these checks
 export const PLAYER_HEARTBEAT_MS = 2000;
+// PeerJS doesn't report a connection whose page went away without closing it (a closed tab, a phone
+// that lost signal), so players ping on every heartbeat and the host drops a connection silent this long
+export const PLAYER_SILENCE_TIMEOUT_MS = 8000;
+export const HOST_LIVENESS_CHECK_MS = 2000;
 // A connection attempt still not open after this long is abandoned and tried again. An attempt made
 // while the host page is reloading can stall without an error, so keep this short.
 export const PENDING_CONNECTION_TIMEOUT_MS = 4_000;
@@ -211,6 +215,7 @@ export const JOIN_ERROR_MESSAGES: Record<JoinError, string> = {
 };
 export const ALREADY_CONNECTED_MESSAGE = 'Player already connected';
 export const ALREADY_EXISTS_MESSAGE = 'Player already exists';
+export const REMOVED_MESSAGE = 'The moderator removed you from the game.';
 
 // Whether a JOIN_ERROR should stop the player's automatic reconnects. "Already connected" clears
 // by itself once the host notices the player's previous connection dropped, so keep retrying.
@@ -365,6 +370,43 @@ export const useHostGame = (roomCode: string) => {
     const tokensRef = useRef<Record<string, string>>((() => {
         try { return JSON.parse(localStorage.getItem(`host_tokens_${roomCode}`) || '{}'); } catch { return {}; }
     })());
+    // Ids the host kicked, refused if they try to join again. Persisted like the tokens.
+    const kickedRef = useRef<Set<string>>((() => {
+        try {
+            const saved = JSON.parse(localStorage.getItem(`host_kicked_${roomCode}`) || '[]');
+            return new Set<string>(Array.isArray(saved) ? saved.filter((id: unknown) => typeof id === 'string') : []);
+        } catch { return new Set<string>(); }
+    })());
+
+    // Player ids with an open connection, for showing who is away
+    const [connectedIds, setConnectedIds] = useState<string[]>([]);
+    const syncConnected = useCallback(() => {
+        setConnectedIds(Array.from(new Set(connPlayerRef.current.values())));
+    }, []);
+
+    // When each connection last sent anything
+    const lastSeenRef = useRef<Map<DataConnection, number>>(new Map());
+    const forgetConnection = useCallback((conn: DataConnection) => {
+        connectionsRef.current = connectionsRef.current.filter(c => c !== conn);
+        connPlayerRef.current.delete(conn);
+        lastSeenRef.current.delete(conn);
+        syncConnected();
+    }, [syncConnected]);
+
+    // Drop connections that have gone quiet: the player shows as away, and they can join again
+    // without being refused as "already connected"
+    useEffect(() => {
+        const interval = setInterval(() => {
+            const now = Date.now();
+            for (const [conn, seen] of lastSeenRef.current) {
+                if (now - seen <= PLAYER_SILENCE_TIMEOUT_MS) continue;
+                console.warn('Dropping silent connection:', conn.peer);
+                forgetConnection(conn);
+                conn.close();
+            }
+        }, HOST_LIVENESS_CHECK_MS);
+        return () => clearInterval(interval);
+    }, [forgetConnection]);
 
     // Keep ref sync
     useEffect(() => {
@@ -433,15 +475,29 @@ export const useHostGame = (roomCode: string) => {
 
             conn.on('open', () => {
                 if (!connectionsRef.current.includes(conn)) connectionsRef.current.push(conn);
+                lastSeenRef.current.set(conn, Date.now());
             });
 
             conn.on('data', (data) => {
+                // Anything counts as a sign of life, but only while the connection is still tracked
+                if (lastSeenRef.current.has(conn)) lastSeenRef.current.set(conn, Date.now());
                 const msg = data as NetworkMessage;
                 if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+                if (msg.type === 'PING') return;
 
                 if (msg.type === 'PLAYER_JOIN') {
                     const joining = sanitizeJoinPayload(msg.payload);
                     if (!joining) return;
+
+                    // A connection speaks for one player only, so it can't fill the room with made-up ones
+                    const bound = connPlayerRef.current.get(conn);
+                    if (bound && bound !== joining.id) return;
+
+                    if (kickedRef.current.has(joining.id)) {
+                        conn.send({ type: 'JOIN_ERROR', payload: { message: REMOVED_MESSAGE } });
+                        setTimeout(() => conn.close(), 500);
+                        return;
+                    }
 
                     const token = (msg.payload as any).token;
                     if (!isValidToken(token)) return;
@@ -471,6 +527,7 @@ export const useHostGame = (roomCode: string) => {
                     }
 
                     connPlayerRef.current.set(conn, joining.id);
+                    syncConnected();
                     if (tokenStatus === 'new') {
                         tokensRef.current[joining.id] = token;
                         try { localStorage.setItem(`host_tokens_${roomCode}`, JSON.stringify(tokensRef.current)); } catch {}
@@ -495,15 +552,11 @@ export const useHostGame = (roomCode: string) => {
                 }
             });
 
-            conn.on('close', () => {
-                connectionsRef.current = connectionsRef.current.filter(c => c !== conn);
-                connPlayerRef.current.delete(conn);
-            });
+            conn.on('close', () => forgetConnection(conn));
 
             conn.on('error', (err) => {
                 console.error('Connection error:', err);
-                connectionsRef.current = connectionsRef.current.filter(c => c !== conn);
-                connPlayerRef.current.delete(conn);
+                forgetConnection(conn);
             });
         };
 
@@ -562,7 +615,23 @@ export const useHostGame = (roomCode: string) => {
             if (reconnectTimer) clearTimeout(reconnectTimer);
             peerRef.current?.destroy();
         };
-    }, [roomCode]);
+    }, [roomCode, forgetConnection]);
+
+    // Remove a player for good: they leave the game, their connection is closed and they can't rejoin
+    const kickPlayer = useCallback((playerId: string) => {
+        setGameState(prev => applyKick(prev, playerId));
+        kickedRef.current.add(playerId);
+        try { localStorage.setItem(`host_kicked_${roomCode}`, JSON.stringify([...kickedRef.current])); } catch {}
+        for (const [conn, pid] of connPlayerRef.current) {
+            if (pid !== playerId) continue;
+            connPlayerRef.current.delete(conn);
+            // No more state for them; the message below is the last thing they get
+            connectionsRef.current = connectionsRef.current.filter(c => c !== conn);
+            if (conn.open) conn.send({ type: 'JOIN_ERROR', payload: { message: REMOVED_MESSAGE } });
+            setTimeout(() => conn.close(), 500);
+        }
+        syncConnected();
+    }, [roomCode, syncConnected]);
 
     // Host Action to close game
     const closeGame = useCallback(() => {
@@ -580,13 +649,14 @@ export const useHostGame = (roomCode: string) => {
         }
         localStorage.removeItem(`host_state_${roomCode}`);
         localStorage.removeItem(`host_tokens_${roomCode}`);
+        localStorage.removeItem(`host_kicked_${roomCode}`);
     }, [roomCode]);
 
     const updateState = useCallback((updater: (prev: GameState) => GameState) => {
         setGameState(prev => updater(prev));
     }, []);
 
-    return { gameState, updateState, closeGame, hostError };
+    return { gameState, updateState, closeGame, kickPlayer, connectedIds, hostError };
 };
 
 // Hook for the PLAYER
@@ -754,6 +824,8 @@ export const usePlayerGame = (roomCode: string, currentPlayer: Player) => {
                 console.log('Heartbeat: Connection lost, retrying host...');
                 if (peer.open) connectToHost();
             } else {
+                // Lets the host tell a live player from one whose page went away
+                connRef.current.send({ type: 'PING' });
                 // Heartbeat: Use ref to avoid dependency cycle
                 if (!gameStateRef.current) {
                     connRef.current.send({ type: 'REQUEST_STATE', payload: { playerId: currentPlayer.id } });

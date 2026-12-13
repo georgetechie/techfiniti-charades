@@ -11,11 +11,11 @@ npm run dev:api                # Pages Functions on :8788 proxying Vite — open
 npm test                       # vitest run (all tests)
 npx vitest run services/network.test.ts -t "applyJoin"   # one file / one test name
 npx tsc --noEmit               # typecheck the app (root tsconfig EXCLUDES functions/)
-npx tsc --noEmit -p functions  # typecheck the Pages Function (not run in CI)
+npx tsc --noEmit -p functions  # typecheck the Pages Function
 npm run build                  # vite build -> dist/
 ```
 
-No linter is configured. CI (`.github/workflows/deploy.yml`) runs typecheck, tests and build on every push to `main`, then deploys `dist` to the Cloudflare Pages project `charades-ai-party`.
+No linter is configured. CI (`.github/workflows/deploy.yml`) runs both typechecks, tests and build on every push to `main`, then deploys `dist` to the Cloudflare Pages project `charades-ai-party`.
 
 AI clues need `GEMINI_API_KEY` in `.dev.vars` locally (a Cloudflare Pages secret in production). Without it `/api/clues` returns 503 and only the built-in clue lists work.
 
@@ -34,6 +34,8 @@ There is no `src/`: app code sits at the repo root (`App.tsx`, `types.ts`, `cons
 Security rules the host code relies on; keep them when changing it:
 - A player's identity is the connection→player-id map (`connPlayerRef`), never a `playerId` in a message.
 - Join data goes through `sanitizeJoinPayload` (whitelists fields, never trusts `isHost`).
+- A connection can join as one player only; a second `PLAYER_JOIN` with another id is ignored.
+- Kicks go through the hook's `kickPlayer`, which records the id (localStorage `host_kicked_<roomCode>`, outside `GameState`) so the player can't rejoin.
 - A per-device join token (localStorage `charades_token_<id>`, checked by `checkJoinToken`) stops someone reusing a visible player id. Tokens are kept outside `GameState` because state is broadcast.
 - The 8-character room code (CSPRNG, in `Landing.tsx`) is the only secret needed to join.
 
@@ -43,7 +45,7 @@ The game rules are **pure exported functions** in `network.ts` (`applyJoin`, `ap
 
 **Clue pipeline:** `services/geminiService.ts` `generateClues()` first draws from `data/clues.ts` (`PREDEFINED_CLUES`), then POSTs to `/api/clues` for any shortfall. It returns `{ clues, warning? }`; on failure it returns fewer clues and a user-facing warning, never placeholder text. `functions/api/clues.ts` builds the prompt on the server (so the endpoint can't be used as a general Gemini relay), validates input (`count` 1–50, difficulty Easy/Medium/Hard, at most 10 avoid items), and rate-limits before calling Gemini (10 requests per minute per IP, 600 per hour overall).
 
-**`services/rateLimit.ts` is imported by both the Pages Function and the tests.** Keep it free of DOM and Workers types. It uses per-isolate memory by default; when a `RATE_LIMIT_KV` KV binding exists it uses KV and falls back to memory if KV throws.
+**`services/rateLimit.ts` and `services/clueText.ts` are imported by both the Pages Function and the tests.** Keep them free of DOM and Workers types. It uses per-isolate memory by default; when a `RATE_LIMIT_KV` KV binding exists it uses KV and falls back to memory if KV throws.
 
 ## Conventions and gotchas
 
@@ -51,4 +53,4 @@ The game rules are **pure exported functions** in `network.ts` (`applyJoin`, `ap
 - Team colors are stored as class strings (`'bg-red-500'`) and turned into others at runtime with `.replace('bg-', 'text-')`. Tailwind only generates classes it finds written out in full in the source, so any new color needs both its `bg-` and `text-` class written out in `constants.ts`.
 - Tests run in the Node environment; files that need a DOM switch to jsdom with a `// @vitest-environment jsdom` comment. `services/network.hooks.test.ts` tests the hooks against a fake `peerjs` module, rendered with `createRoot` and `act` (no Testing Library); copy that setup for new hook tests.
 - After a reload the PeerJS broker can still hold the host's peer id for a few seconds. The host retries on `unavailable-id` (up to `MAX_HOST_ID_RETRIES`), and the same retry covers React StrictMode's double mount in dev.
-- Host state is saved to localStorage as `host_state_<roomCode>` / `host_tokens_<roomCode>`. When the shape of `GameState` changes, update `hydrateState` so older saves still load.
+- Host state is saved to localStorage as `host_state_<roomCode>` / `host_tokens_<roomCode>` / `host_kicked_<roomCode>`; `closeGame` (run when the host exits) removes them. When the shape of `GameState` changes, update `hydrateState` so older saves still load.
