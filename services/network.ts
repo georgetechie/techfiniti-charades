@@ -17,8 +17,9 @@ export const MAX_HOST_ID_RETRIES = 15;
 export const HOST_RECONNECTING_MESSAGE = 'Lost connection to the server. Reconnecting…';
 // Players keep their reconnect loop running between these checks
 export const PLAYER_HEARTBEAT_MS = 2000;
-// A connection attempt still not open after this long is abandoned and tried again
-export const PENDING_CONNECTION_TIMEOUT_MS = 10_000;
+// A connection attempt still not open after this long is abandoned and tried again. An attempt made
+// while the host page is reloading can stall without an error, so keep this short.
+export const PENDING_CONNECTION_TIMEOUT_MS = 4_000;
 // Heartbeats in a row without a connection before the player stops trying (about 2 minutes)
 export const PLAYER_MAX_FAILED_ATTEMPTS = 60;
 export const HOST_UNREACHABLE_MESSAGE = "Can't reach the host. The game may have ended.";
