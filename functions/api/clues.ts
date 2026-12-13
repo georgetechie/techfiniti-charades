@@ -21,7 +21,8 @@ const GLOBAL_WINDOW_MS = 60 * 60_000;
 
 const memoryStore = createMemoryStore();
 
-const MODEL = 'gemini-2.5-flash';
+// gemini-2.5-flash was retired for new users (Gemini answered 404 and named this replacement)
+const MODEL = 'gemini-3.5-flash-lite';
 // Give up on Gemini after this long rather than hold the request open
 const UPSTREAM_TIMEOUT_MS = 15_000;
 const DIFFICULTIES = ['Easy', 'Medium', 'Hard'];
